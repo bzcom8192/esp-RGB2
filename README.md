@@ -1,0 +1,141 @@
+# ESP32-C3 Super Mini — WS2812 + BLE config + audio-reactive speed
+
+Ported from the ESP01 (ESP8266 + WiFi/UDP) version to ESP32-C3, replacing
+WiFi/UDP with BLE, and adding an audio envelope input that speeds up the
+currently running animation.
+
+## ⚠️ Before you flash — please read
+
+This code was written and reviewed carefully, but **could not be
+compiled in this environment** (no network access to fetch the
+ESP32 Arduino core / NimBLE-Arduino toolchain here). Please do a
+`pio run` build locally first and send back any compiler errors —
+most likely spots for a mismatch are the NimBLE-Arduino callback
+signatures (they changed between v1.4.x and v2.x; this code targets
+**v1.4.x**, pinned in `platformio.ini`).
+
+## Wiring / pin map
+
+| Signal | GPIO | Notes |
+|---|---|---|
+| WS2812 data out | **GPIO4** | add a 300-500Ω resistor near this pin; no level shifter (3V3 direct) — see note below |
+| Audio envelope (analog in) | **GPIO0** (ADC1_CH0) | from your amp/expansion board's analog envelope output, common ground |
+| PC817 gate (digital in) | **GPIO1** | "sound present" flag — HIGH = sound. If your opto circuit idles HIGH, flip `AUDIO_GATE_HOLD_MS` logic or add a pulldown, whichever matches your board |
+| Status LED | **GPIO8** | onboard blue LED on most Super Mini boards, active-LOW |
+
+GPIO2/8/9 are strapping pins on the C3 — GPIO8 is reused here only as an
+*output* after boot, which is safe (strapping is only sampled during
+reset). GPIO2/9 are left free.
+
+**No level shifter**: run the data line as short as possible, LED #1
+close to the board. If you see the first few pixels glitch, the
+1N4148-in-series-with-5V trick mentioned earlier in our chat is a
+no-extra-parts fix.
+
+**Power**: size your 5V supply for your actual LED count/brightness cap,
+not full-white theoretical max — set `u16_brightness` accordingly.
+
+`NUM_LEDS` is set to 260 in `main.cpp` — change it to your actual count
+(200-300 all work fine with this code as-is).
+
+## BLE
+
+- Device name: `LED-Strip-01` (change in `credentials.h`)
+- Service UUID: `6e400001-b5a3-f393-e0a9-e50e24dcca9e`
+- Write characteristic (app → device): `6e400002-...` — Write / Write-without-response
+- Notify characteristic (device → app): `6e400003-...` — Notify
+
+### Framing
+
+Every Modbus-style frame (built in `protocol.cpp`) is wrapped with a
+1-byte length prefix before going over BLE:
+
+```
+first chunk  : [totalLen][frame bytes...]
+later chunks : [frame bytes...]           (only if it didn't fit in one write/notify)
+```
+
+If your app negotiates a large MTU (device offers up to 247), everything
+fits in a single write/notify and you never see a "later chunk". If MTU
+negotiation fails, the device automatically falls back to sending/
+receiving in pieces — **your mobile app needs to implement the same
+1-byte-length-prefix + continuation scheme** on both directions.
+
+### Function codes
+
+| Code | Name | Frame (after ID+FUNC) |
+|---|---|---|
+| 0x03 | READ_HOLD_REG | START(2) QTY(2) |
+| 0x04 | READ_INPUT_REG | START(2) QTY(2) |
+| 0x06 | WRITE_SINGLE_REG | ADDR(2) DATA(2) |
+| 0x10 | WRITE_MULTI_REG | START(2) QTY(2) DATA(2×QTY) |
+| 0x31 | WRITE_SINGLE_INP | ADDR(2) DATA(2) — debug/bench only |
+| 0x33 | WRITE_BIT_MASK | ADDR(2) BITPOS(1) BITVAL(1) |
+| 0x34 | TOGGLE_BIT | ADDR(2) BITPOS(1) 0x00 |
+| 0xFE | PING | DATA(2), send 0xFFFF to get a pong back |
+| 0xFF | RESTART | 0xFF to trigger reboot |
+
+All frames end with a 2-byte Modbus CRC16 (same algorithm as before).
+`OTA_START/DATA/END (0x80-0x82)` are defined but **not implemented** —
+reserved for a future BLE OTA feature.
+
+## Register map
+
+### Holding (`u16_hold[]`, size 16) — config, persisted to NVS
+
+| idx | name | meaning |
+|---|---|---|
+| 0 | `hold_bits0` | bit0 `manualMode`, bit1 `audioEnable` |
+| 1 | `selectedMode` | forced mode when `manualMode`=1 |
+| 2 | `frameInterval` | base animation speed (ms) |
+| 3 | `modeDuration` | auto-cycle duration (×100ms) |
+| 4-5 | `colorHigh/colorLow` | static color 1 (R in low byte of `colorHigh`; G high byte / B low byte of `colorLow`) |
+| 6 | `brightness` | 0-255 |
+| 7-8 | `colorHigh2/colorLow2` | static color 2, same packing |
+| 9 | `audioModeMask` | bit N = mode N is audio-reactive |
+| 10 | `audioGain` | percent, 100 = 1× |
+| 11 | `audioNoiseFloor` | ADC counts (0-4095) treated as silence |
+| 12 | `audioAttackMs` | envelope attack time constant |
+| 13 | `audioDecayMs` | envelope decay time constant |
+| 14 | `speedMultMin` | percent, floor of the speed range |
+| 15 | `speedMultMax` | percent, ceiling of the speed range |
+
+### Input (`u16_input[]`, size 8) — read-only status
+
+| idx | name | meaning |
+|---|---|---|
+| 0 | `activeMode` | mode actually running now |
+| 1-2 | `uptimeLow/High` | seconds since boot, 32-bit split |
+| 3 | `bleConnStatus` | 0/1 |
+| 4 | `audioLevelRaw` | smoothed envelope (debug/tuning) |
+| 5 | `input_bits0` | bit0 `audioGate` (1 = sound present) |
+
+`Mode` enum (0-based): `RAINBOW_CYCLE, COMET, WAVES, COLOR_WIPE,
+FAST_SWEEP, DUAL_COMET, METEOR_RAIN, PULSE_TRAILS, RADAR,
+SPECTRUM_PHASE, COLOR_MIX_WAVES` (11 modes, indices 0-10), then
+`STATIC1`=11, `STATIC2`=12. Set the corresponding bit in
+`audioModeMask` for any of these you want audio-reactive.
+
+## Audio behaviour recap
+
+- Envelope in on GPIO0 is smoothed with independent attack/decay
+  (`audioAttackMs`/`audioDecayMs`), then noise-floor-subtracted and
+  gain-scaled, and mapped into the `[speedMultMin, speedMultMax]`
+  percent range.
+- The PC817 gate on GPIO1 latches "sound present" for 300ms after the
+  last HIGH pulse (`AUDIO_GATE_HOLD_MS` in `audio.cpp`) so it doesn't
+  flicker between beats.
+- When there's no sound (gate low), `audioEnable` is off, or the
+  running mode isn't flagged in `audioModeMask`, speed reverts to
+  the normal `frameInterval` — as agreed.
+
+## Config persistence
+
+`u16_hold[]` is saved to NVS as a raw byte blob (`Preferences`,
+namespace `ledcfg`, key `hold`) whenever a register write lands,
+debounced by 1s so rapid slider drags in the app don't hammer flash.
+
+## Not implemented yet (by agreement, for a later round)
+
+- OTA firmware update over BLE
+- Periodic BLE notify/heartbeat (app polls `READ_INPUT_REG` instead)
