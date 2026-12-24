@@ -4,6 +4,7 @@
 #include "credentials.h"
 #include "version.h"
 #include "variable.h"
+#include "led_config.h"
 #include "protocol.h"
 #include "ble.h"
 #include "audio.h"
@@ -17,10 +18,29 @@
 #define LED_DATA_PIN      4
 #define STATUS_LED_PIN    8     // onboard blue LED on most Super Mini boards, active-LOW
 
-#define NUM_LEDS           120  // adjust to your actual strip length (200-300 supported)
-
 Preferences prefs;
-Adafruit_NeoPixel strip(NUM_LEDS, LED_DATA_PIN, NEO_GRB + NEO_KHZ800);
+Adafruit_NeoPixel strip(LED_COUNT_DEFAULT, LED_DATA_PIN, NEO_GRB + NEO_KHZ800);
+
+// Number of LEDs being driven. Only applyLedCount() changes it, always together with the strip
+// buffer; the requested value lives in u16_ledCount.
+static uint16_t ledCount = LED_COUNT_DEFAULT;
+
+// BLE writes arrive on the NimBLE task, which can interrupt loop() at any point. Only loop() may
+// touch `strip`, so the callbacks just leave a request here for applyStripRequests().
+static volatile bool brightnessRequested = false;
+static volatile bool clearRequested      = false;
+static volatile bool blackoutRequested   = false;
+
+// Animation positions that depend on the LED count; reset whenever it changes.
+struct FxPositions {
+    uint16_t cometHead  = 0;
+    uint16_t wipeIndex  = 0;
+    int16_t  dualA      = 0;
+    int16_t  dualB      = -1;   // -1 = start from the last LED
+    uint16_t meteorPos  = 0;
+    uint16_t radarAngle = 0;
+};
+static FxPositions fx;
 
 uint32_t    u32_frame           = 0;
 uint32_t    u32_modeChange      = 0;
@@ -73,6 +93,8 @@ void setup() {
     }
     u16_activeMode = u16_selectedMode;
 
+    ledCount = u16_ledCount;
+    strip.updateLength(ledCount);
     strip.begin();
     strip.setBrightness(u16_brightness & 0xFF);
     strip.show();
@@ -88,9 +110,47 @@ void setup() {
     u32_uptime      = millis() / 1000;
 }
 
+static void applyLedCount(uint16_t count) {
+    // Turn everything off at the old length first, or LEDs past a shorter count stay lit.
+    strip.clear();
+    strip.show();
+
+    strip.updateLength(count);
+    if (strip.numPixels() != count) {
+        // Out of memory: go back to the count that worked.
+        strip.updateLength(ledCount);
+        u16_ledCount    = ledCount;
+        configDirty     = true;
+        u32_configTimer = millis();
+        return;
+    }
+    ledCount = count;
+    fx = FxPositions();
+}
+
+static void applyStripRequests() {
+    if (blackoutRequested) {
+        blackoutRequested = false;
+        strip.clear();
+        strip.show();
+        mode = (Mode)MODE_COUNT;
+    }
+    if (brightnessRequested) {
+        brightnessRequested = false;
+        strip.setBrightness(u16_brightness & 0xFF);
+    }
+    if (clearRequested) {
+        clearRequested = false;
+        strip.clear();
+    }
+    uint16_t wanted = u16_ledCount;
+    if (wanted != ledCount && ledCountValid(wanted)) applyLedCount(wanted);
+}
+
 void loop() {
     bleLoop();
     audioUpdate();
+    applyStripRequests();
     display();
 
     if (millis() - u32_Timer1 >= 1000) {
@@ -123,7 +183,7 @@ void onHoldingRegistersWritten(uint16_t start, uint16_t quantity) {
 
     // brightness register touched -> apply immediately
     if (start <= 6 && 6 < end) {
-        strip.setBrightness(u16_brightness & 0xFF);
+        brightnessRequested = true;
         #ifdef __DEBUG
         Serial.printf("[BLE_WRITE] Brightness updated: %d\n", u16_brightness & 0xFF);
         #endif
@@ -135,10 +195,10 @@ void onHoldingRegistersWritten(uint16_t start, uint16_t quantity) {
         Serial.printf("[BLE_WRITE] selectedMode register touched. Current value: %d\n", u16_selectedMode);
         #endif
 
-        if (u16_selectedMode <= STATIC2) {
+        if (u16_selectedMode <= CUSTOM_PIXELS) {
             mode = (Mode)u16_selectedMode;
             u16_activeMode = u16_selectedMode;
-            strip.clear();
+            clearRequested = true;
 
             // บังคับ set bit 0 (manualMode) เป็น 1
             u16_hold[0] |= 0x0001;
@@ -223,16 +283,16 @@ static uint32_t Wheel(uint8_t pos) {
 }
 
 void fxRainbowCycle() {
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
-        uint8_t p = (i * 256 / NUM_LEDS + u8_wheelPos) & 0xFF;
+    for (uint16_t i = 0; i < ledCount; i++) {
+        uint8_t p = (i * 256 / ledCount + u8_wheelPos) & 0xFF;
         strip.setPixelColor(i, Wheel(p));
     }
 }
 
 void fxComet() {
-    static uint16_t head = 0;
+    uint16_t& head = fx.cometHead;
     static uint8_t hue = 0;
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+    for (uint16_t i = 0; i < ledCount; i++) {
         uint32_t c = strip.getPixelColor(i);
         uint8_t r = ((c >> 16) & 0xFF) * 180 / 255;
         uint8_t g = ((c >> 8) & 0xFF) * 180 / 255;
@@ -240,14 +300,14 @@ void fxComet() {
         strip.setPixelColor(i, r, g, b);
     }
     strip.setPixelColor(head, Wheel(hue));
-    head = (head + 1) % NUM_LEDS;
+    head = (head + 1) % ledCount;
     if (head == 0) hue += 8;
 }
 
 void fxWaves() {
     static uint16_t t = 0; t += 2;
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
-        float x = (float)i / NUM_LEDS;
+    for (uint16_t i = 0; i < ledCount; i++) {
+        float x = (float)i / ledCount;
         float w1 = sinf((x * 6.283f * 3.0f) + t * 0.020f);
         float w2 = sinf((x * 6.283f * 7.0f) - t * 0.017f);
         float w3 = sinf((x * 6.283f * 1.0f) + t * 0.011f);
@@ -264,13 +324,13 @@ void fxWaves() {
 }
 
 void fxColorWipe() {
-    static uint16_t index = 0;
+    uint16_t& index = fx.wipeIndex;
     static uint8_t phase = 0;
-    for (uint16_t i = 0; i <= index && i < NUM_LEDS; i++) {
+    for (uint16_t i = 0; i <= index && i < ledCount; i++) {
         uint8_t p = (phase + i * 4) & 0xFF;
         strip.setPixelColor(i, Wheel(p));
     }
-    if (++index >= NUM_LEDS) {
+    if (++index >= ledCount) {
         index = 0;
         phase += 35;
         strip.clear();
@@ -279,30 +339,31 @@ void fxColorWipe() {
 
 void fxFastSweep() {
     static uint8_t off = 0; off += 6;
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+    for (uint16_t i = 0; i < ledCount; i++) {
         strip.setPixelColor(i, Wheel(off + i));
     }
 }
 
 void fxDualComet() {
-    static int16_t a = 0;
-    static int16_t b = NUM_LEDS - 1;
+    int16_t& a = fx.dualA;
+    int16_t& b = fx.dualB;
+    if (b < 0) b = ledCount - 1;
     static uint8_t hue = 0;
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+    for (uint16_t i = 0; i < ledCount; i++) {
         uint32_t c = strip.getPixelColor(i);
         strip.setPixelColor(i, ((c>>16)&0xFF)*200/255, ((c>>8)&0xFF)*200/255, (c&0xFF)*200/255);
     }
     strip.setPixelColor(a, Wheel(hue));
     strip.setPixelColor(b, Wheel(hue + 128));
-    a = (a + 1) % NUM_LEDS;
-    b = (b - 1 + NUM_LEDS) % NUM_LEDS;
+    a = (a + 1) % ledCount;
+    b = (b - 1 + ledCount) % ledCount;
     if (a == 0) hue += 10;
 }
 
 void fxMeteorRain() {
-    static uint16_t pos = 0;
+    uint16_t& pos = fx.meteorPos;
     static uint8_t hue = 0;
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+    for (uint16_t i = 0; i < ledCount; i++) {
         uint32_t c = strip.getPixelColor(i);
         uint8_t r = ((c>>16)&0xFF); r = (r>12)? r-12:0;
         uint8_t g = ((c>>8)&0xFF);  g = (g>12)? g-12:0;
@@ -321,17 +382,17 @@ void fxMeteorRain() {
         }
     }
     pos++;
-    if (pos >= NUM_LEDS + 20) { pos = 0; hue += 25; }
+    if (pos >= ledCount + 20) { pos = 0; hue += 25; }
 }
 
 void fxPulseTrails() {
     static uint16_t t = 0; t++;
     strip.clear();
     for (uint8_t k = 0; k < 4; k++) {
-        uint16_t center = (t * (2 + k) + k * 150) % (NUM_LEDS + 200);
+        uint16_t center = (t * (2 + k) + k * 150) % (ledCount + 200);
         for (int16_t x = -25; x <= 25; x++) {
             int16_t pos = (int16_t)center + x - 100;
-            if (pos >= 0 && pos < (int16_t)NUM_LEDS) {
+            if (pos >= 0 && pos < (int16_t)ledCount) {
                 int16_t d = abs(x);
                 uint8_t amp = (d < 26) ? (uint8_t)((26 - d) * 10) : 0;
                 uint8_t hue = u8_wheelPos + k * 40;
@@ -350,18 +411,18 @@ void fxPulseTrails() {
 }
 
 void fxRadar() {
-    static uint16_t angle = 0; angle = (angle + 4) % (NUM_LEDS * 4);
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+    uint16_t& angle = fx.radarAngle; angle = (angle + 4) % (ledCount * 4);
+    for (uint16_t i = 0; i < ledCount; i++) {
         uint32_t c = strip.getPixelColor(i);
         strip.setPixelColor(i, ((c>>16)&0xFF)*220/255, ((c>>8)&0xFF)*220/255, (c&0xFF)*220/255);
     }
-    uint16_t pos = (angle / 4) % NUM_LEDS;
+    uint16_t pos = (angle / 4) % ledCount;
     strip.setPixelColor(pos, Wheel(u8_wheelPos + angle / 8));
 }
 
 void fxSpectrumPhase() {
     static uint16_t t = 0; t++;
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+    for (uint16_t i = 0; i < ledCount; i++) {
         uint8_t hue = u8_wheelPos + i * 3;
         float ph = sinf((t * 0.03f) + i * 0.02f) * 0.5f + 0.5f;
         uint32_t c = Wheel(hue);
@@ -374,8 +435,8 @@ void fxSpectrumPhase() {
 
 void fxColorMixWaves() {
     static uint16_t t = 0; t += 2;
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
-        float x = (float)i / NUM_LEDS;
+    for (uint16_t i = 0; i < ledCount; i++) {
+        float x = (float)i / ledCount;
         float a = sinf(x * 6.283f * 5.0f + t * 0.018f);
         float b = sinf(x * 6.283f * 2.0f - t * 0.013f);
         float m = (a + b) * 0.5f;
@@ -426,6 +487,8 @@ void nextMode() {
 // NVS config persistence - raw uint16 register blob, as agreed
 // ---------------------------------------------------------------------
 void loadConfig() {
+    setHoldDefaults(u16_hold, HOLD_REG_SIZE);
+
     prefs.begin("ledcfg", false);
 
     // พยายามโหลดข้อมูลทั้งหมด
@@ -437,36 +500,8 @@ void loadConfig() {
 
     prefs.end();
 
-    // ถ้าโหลดไม่ได้เลย หรือขนาดไม่ตรงกัน ให้ใช้ค่า Default
-    if (got == 0 || got < 32) { // เช็คเผื่อไว้ว่าต้องโหลดอย่างน้อยถึง Reg 32
-        #ifdef __DEBUG
-        Serial.println("Config mismatch or empty. Applying defaults...");
-        #endif
-
-        u16_frameInterval = 30;
-        u16_modeDuration  = 100;
-        u16_brightness    = 128;
-        u16_speedMultMin  = 100;
-        u16_speedMultMax  = 300;
-        u16_audioGain     = 100;
-        u16_audioBrightMin = 10;
-        u16_audioBrightMax = 100;
-
-        // 🔥 สำคัญมาก: ตั้งค่า Default ให้ Custom Pixel (Reg 32-272) เป็นสีขาว (FFFFFF)
-        for (int i = 0; i < 120; i++) {
-            u16_hold[32 + (i * 2)]     = 0x00FF; // R = 255 (เก็บใน Byte ล่าง)
-            u16_hold[33 + (i * 2)]     = 0xFFFF; // G = 255 (Byte บน), B = 255 (Byte ล่าง)
-        }
-    } else {
-        // ถ้าโหลดสำเร็จ แต่อยากเช็คค่าให้ชัวร์
-        #ifdef __DEBUG
-        Serial.printf("Debug: First Pixel Reg[32]=0x%04X, Reg[33]=0x%04X\n", u16_hold[32], u16_hold[33]);
-        #endif
-    }
-
-    // Sane defaults for specific registers if they are still 0 after loading
-    if (u16_frameInterval == 0) u16_frameInterval = 30;
-    if (u16_brightness == 0)    u16_brightness    = 128;
+    // blob เก่าที่สั้นกว่า หรือไม่มีจำนวน LED จะได้ค่า Default เฉพาะส่วนที่ขาด
+    finishHoldLoad(u16_hold, HOLD_REG_SIZE, got);
 }
 
 void saveConfig() {
@@ -489,15 +524,12 @@ float mapFloat(float x, float in_min, float in_max, float out_min, float out_max
     return (x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min;
 }
 
-// ตัวแปรสำหรับเก็บค่าความสว่างล่าสุดเพื่อทำ Smoothing
-static uint8_t lastAudioBrightness = 128;
 
 void fxCustomPixels(float mult) {
     // 1. วาดสีตาม Register ปกติ (คงเดิม)
-    for (uint16_t i = 0; i < NUM_LEDS; i++) {
-        if (i > 254) break;
-        uint16_t regR  = u16_hold[32 + (i * 2)];
-        uint16_t regGB = u16_hold[33 + (i * 2)];
+    for (uint16_t i = 0; i < ledCount; i++) {
+        uint16_t regR  = u16_hold[REG_CUSTOM_PIXELS + (i * 2)];
+        uint16_t regGB = u16_hold[REG_CUSTOM_PIXELS + (i * 2) + 1];
         uint8_t r = regR & 0xFF;
         uint8_t g = (regGB >> 8) & 0xFF;
         uint8_t b = regGB & 0xFF;
@@ -559,13 +591,9 @@ void stopAllAnimations(void) {
     #endif
 
     // 1. ดับไฟทั้งหมดทันทีเพื่อลดการใช้กระแสและป้องกันสัญญาณรบกวนบนสาย Data
-    strip.clear();
-    strip.show();
+    //    และตั้ง mode เป็น MODE_COUNT (ซึ่งไม่มีใน switch case) - ทำใน loop() เพราะถูกเรียกจาก BLE task
+    blackoutRequested = true;
 
-    // 2. หยุดการคำนวณโหมดแอนิเมชันโดยบังคับให้ flag เป็น false
-    // หรือจะตั้ง mode เป็น MODE_COUNT (ซึ่งไม่มีใน switch case) ก็ได้
-    mode = (Mode)MODE_COUNT;
-
-    // 3. ถ้ามีตัวแปรควบคุม Audio ให้ปิดชั่วคราว (ถ้ามี)
+    // 2. ถ้ามีตัวแปรควบคุม Audio ให้ปิดชั่วคราว (ถ้ามี)
     set_audioEnable(false);
 }

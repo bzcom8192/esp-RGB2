@@ -67,8 +67,9 @@ bool otaEnd() {
 }
 
 void otaAbort() {
-    if (_otaState == OTA_RECEIVING) {
-        Update.abort();
+    // Also clears OTA_ERROR, otherwise a failed update blocks every later one until reboot
+    if (_otaState != OTA_IDLE) {
+        if (Update.isRunning()) Update.abort();
         _otaState = OTA_IDLE;
         Serial.println("[OTA] Aborted.");
     }

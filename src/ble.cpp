@@ -20,7 +20,8 @@ static NimBLECharacteristic* pCharWrite    = nullptr;
 static NimBLECharacteristic* pCharNotify   = nullptr;
 static bool     connected        = false;
 static uint16_t currentMtu       = 23;      // ATT default until negotiated otherwise
-static uint32_t lastAdvBlinkMs   = 0;
+static uint32_t idleSinceMs      = 0;       // since when we are neither connected nor advertising
+#define ADV_RESTART_DELAY_MS      1000
 
 // --- inbound (write) reassembly state ---
 static uint8_t  rxBuf[PROTOCOL_MAX_FRAME];
@@ -68,6 +69,7 @@ static void notifyFrame(const uint8_t* frame, uint16_t len) {
 class ServerCallbacks : public NimBLEServerCallbacks {
     void onConnect(NimBLEServer* srv, ble_gap_conn_desc* desc) override {
         connected = true;
+        currentMtu = 23;    // the new client has not negotiated yet
         u16_bleConnStatus = 1;
         rxCollecting = false;
         #ifdef __DEBUG
@@ -78,8 +80,10 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 
     void onDisconnect(NimBLEServer* srv) override {
         connected = false;
+        currentMtu = 23;
         u16_bleConnStatus = 0;
         rxCollecting = false;
+        otaAbort();         // a half-finished update must not block the next one
         #ifdef __DEBUG
         Serial.println("[BLE] Client disconnected. Restarting advertising...");
         #endif
@@ -216,9 +220,10 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             uint16_t addr = ((uint16_t)frame[2] << 8) | frame[3];
             uint16_t data = ((uint16_t)frame[4] << 8) | frame[5];
             if (addr >= HOLD_REG_SIZE) return;
-            u16_hold[addr] = data;
+            u16_hold[addr] = acceptHoldWrite(addr, data, u16_hold[addr]);
             onHoldingRegistersWritten(addr, 1);
-            outLen = buildResponseWriteSingle(id, func, addr, data, outBuf, sizeof(outBuf));
+            // Echo what is stored, so a rejected value is visible to the client
+            outLen = buildResponseWriteSingle(id, func, addr, u16_hold[addr], outBuf, sizeof(outBuf));
             break;
         }
                 case WRITE_MULTI_REG: {
@@ -260,7 +265,8 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
                     break;
                 }
 
-                u16_hold[start + i] = ((uint16_t)frame[index] << 8) | frame[index + 1];
+                uint16_t value = ((uint16_t)frame[index] << 8) | frame[index + 1];
+                u16_hold[start + i] = acceptHoldWrite(start + i, value, u16_hold[start + i]);
 
                 index += 2;
                 writtenCount++;
@@ -280,8 +286,10 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             uint8_t  bitPos = frame[4];
             uint8_t  bitVal = frame[5];
             if (addr >= HOLD_REG_SIZE || bitPos > 15) return;
-            if (bitVal) u16_hold[addr] |= (1 << bitPos);
-            else        u16_hold[addr] &= ~(1 << bitPos);
+            uint16_t value = u16_hold[addr];
+            if (bitVal) value |= (1 << bitPos);
+            else        value &= ~(1 << bitPos);
+            u16_hold[addr] = acceptHoldWrite(addr, value, u16_hold[addr]);
             onHoldingRegistersWritten(addr, 1);
             outLen = buildResponseWriteBit(id, func, addr, u16_hold[addr], outBuf, sizeof(outBuf));
             break;
@@ -291,7 +299,7 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             uint16_t addr   = ((uint16_t)frame[2] << 8) | frame[3];
             uint8_t  bitPos = frame[4];
             if (addr >= HOLD_REG_SIZE || bitPos > 15) return;
-            u16_hold[addr] ^= (1 << bitPos);
+            u16_hold[addr] = acceptHoldWrite(addr, u16_hold[addr] ^ (1 << bitPos), u16_hold[addr]);
             onHoldingRegistersWritten(addr, 1);
             outLen = buildResponseWriteBit(id, func, addr, u16_hold[addr], outBuf, sizeof(outBuf));
             break;
@@ -432,6 +440,15 @@ void bleLoop() {
         Serial.println("[BLE] RX: Fragment timeout. Dropping partial frame.");
         #endif
         rxCollecting = false;
+    }
+
+    // Safety net: startAdvertising() in onDisconnect can fail, which would leave the device
+    // unreachable until the next reset.
+    if (pServer->getConnectedCount() > 0 || NimBLEDevice::getAdvertising()->isAdvertising()) {
+        idleSinceMs = millis();
+    } else if (millis() - idleSinceMs > ADV_RESTART_DELAY_MS) {
+        idleSinceMs = millis();
+        NimBLEDevice::startAdvertising();
     }
 }
 

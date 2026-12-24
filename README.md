@@ -35,8 +35,10 @@ no-extra-parts fix.
 **Power**: size your 5V supply for your actual LED count/brightness cap,
 not full-white theoretical max — set `u16_brightness` accordingly.
 
-`NUM_LEDS` is set to 260 in `main.cpp` — change it to your actual count
-(200-300 all work fine with this code as-is).
+The LED count is holding register 18 (`ledCount`, 1-300, default 120). Set it
+from the app; it applies immediately and is saved to NVS. The limits are in
+`src/led_config.h`. Raising the count raises the current draw: a WS2812 takes
+up to about 60 mA at full white, so 300 LEDs can ask for about 18 A.
 
 ## BLE
 
@@ -68,7 +70,7 @@ receiving in pieces — **your mobile app needs to implement the same
 | 0x03 | READ_HOLD_REG | START(2) QTY(2) |
 | 0x04 | READ_INPUT_REG | START(2) QTY(2) |
 | 0x06 | WRITE_SINGLE_REG | ADDR(2) DATA(2) |
-| 0x10 | WRITE_MULTI_REG | START(2) QTY(2) DATA(2×QTY) |
+| 0x10 | WRITE_MULTI_REG | START(2) QTY(2) BYTECOUNT(1) DATA(2×QTY) |
 | 0x31 | WRITE_SINGLE_INP | ADDR(2) DATA(2) — debug/bench only |
 | 0x33 | WRITE_BIT_MASK | ADDR(2) BITPOS(1) BITVAL(1) |
 | 0x34 | TOGGLE_BIT | ADDR(2) BITPOS(1) 0x00 |
@@ -76,12 +78,12 @@ receiving in pieces — **your mobile app needs to implement the same
 | 0xFF | RESTART | 0xFF to trigger reboot |
 
 All frames end with a 2-byte Modbus CRC16 (same algorithm as before).
-`OTA_START/DATA/END (0x80-0x82)` are defined but **not implemented** —
-reserved for a future BLE OTA feature.
+`OTA_START/DATA/END/ABORT` (0x80-0x83) update the firmware over BLE, see
+`src/ota_ble.cpp` and `test_ota.py`.
 
 ## Register map
 
-### Holding (`u16_hold[]`, size 16) — config, persisted to NVS
+### Holding (`u16_hold[]`, size 1024) — config, persisted to NVS
 
 | idx | name | meaning |
 |---|---|---|
@@ -99,6 +101,15 @@ reserved for a future BLE OTA feature.
 | 13 | `audioDecayMs` | envelope decay time constant |
 | 14 | `speedMultMin` | percent, floor of the speed range |
 | 15 | `speedMultMax` | percent, ceiling of the speed range |
+| 16 | `audioBrightMin` | percent, custom-pixel brightness when silent |
+| 17 | `audioBrightMax` | percent, custom-pixel brightness when loud |
+| 18 | `ledCount` | number of LEDs, 1-300. Out-of-range writes are ignored |
+| 19-31 | — | unused |
+| 32-631 | custom pixels | two per LED: R in the low byte, then G high byte / B low byte |
+| 632-1023 | — | unused |
+
+A write response carries the value now stored, so a rejected `ledCount` shows
+up as the old value. Firmware without this register reports 0 for it.
 
 ### Input (`u16_input[]`, size 8) — read-only status
 
@@ -113,7 +124,7 @@ reserved for a future BLE OTA feature.
 `Mode` enum (0-based): `RAINBOW_CYCLE, COMET, WAVES, COLOR_WIPE,
 FAST_SWEEP, DUAL_COMET, METEOR_RAIN, PULSE_TRAILS, RADAR,
 SPECTRUM_PHASE, COLOR_MIX_WAVES` (11 modes, indices 0-10), then
-`STATIC1`=11, `STATIC2`=12. Set the corresponding bit in
+`STATIC1`=11, `STATIC2`=12, `CUSTOM_PIXELS`=13. Set the corresponding bit in
 `audioModeMask` for any of these you want audio-reactive.
 
 ## Audio behaviour recap
@@ -134,8 +145,9 @@ SPECTRUM_PHASE, COLOR_MIX_WAVES` (11 modes, indices 0-10), then
 `u16_hold[]` is saved to NVS as a raw byte blob (`Preferences`,
 namespace `ledcfg`, key `hold`) whenever a register write lands,
 debounced by 1s so rapid slider drags in the app don't hammer flash.
+On load, registers missing from a shorter blob get their defaults, and a
+`ledCount` outside 1-300 (older firmware saved 0) becomes 120.
 
 ## Not implemented yet (by agreement, for a later round)
 
-- OTA firmware update over BLE
 - Periodic BLE notify/heartbeat (app polls `READ_INPUT_REG` instead)
