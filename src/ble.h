@@ -4,14 +4,14 @@
 #include <Arduino.h>
 
 void bleSetup();
-void bleLoop();               // call every loop(); handles fragment-reassembly timeout
+void bleLoop();               // call every loop(); keeps the device advertising
 
 bool bleIsConnected();
+bool bleRestartDue();         // a client asked for a restart and its reply has had time to go out
 
 // Set by main.cpp after a WRITE_MULTI_REG / WRITE_SINGLE_REG / bit-write touches
 // the holding registers, so main.cpp knows to (a) apply side effects like
-// strip.setBrightness() and (b) debounce a save to NVS. Declared here so
-// ble.cpp can call it directly from the dispatcher without a header cycle.
+// strip.setBrightness() and (b) debounce a save to NVS. Runs on the BLE task.
 extern void onHoldingRegistersWritten(uint16_t start, uint16_t quantity);
 
 #endif // __BLE_H__

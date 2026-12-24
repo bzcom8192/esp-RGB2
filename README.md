@@ -4,15 +4,12 @@ Ported from the ESP01 (ESP8266 + WiFi/UDP) version to ESP32-C3, replacing
 WiFi/UDP with BLE, and adding an audio envelope input that speeds up the
 currently running animation.
 
-## ⚠️ Before you flash — please read
+## Building
 
-This code was written and reviewed carefully, but **could not be
-compiled in this environment** (no network access to fetch the
-ESP32 Arduino core / NimBLE-Arduino toolchain here). Please do a
-`pio run` build locally first and send back any compiler errors —
-most likely spots for a mismatch are the NimBLE-Arduino callback
-signatures (they changed between v1.4.x and v2.x; this code targets
-**v1.4.x**, pinned in `platformio.ini`).
+`pio run -e esp32-c3-supermini`. The code targets NimBLE-Arduino **1.4.x** (callback signatures changed in
+2.x). `platformio.ini` pins `espressif32@6.10.0`.
+
+Host tests, no board needed: `test/host/run.sh` (g++ only).
 
 ## Wiring / pin map
 
@@ -20,7 +17,6 @@ signatures (they changed between v1.4.x and v2.x; this code targets
 |---|---|---|
 | WS2812 data out | **GPIO4** | add a 300-500Ω resistor near this pin; no level shifter (3V3 direct) — see note below |
 | Audio envelope (analog in) | **GPIO0** (ADC1_CH0) | from your amp/expansion board's analog envelope output, common ground |
-| PC817 gate (digital in) | **GPIO1** | "sound present" flag — HIGH = sound. If your opto circuit idles HIGH, flip `AUDIO_GATE_HOLD_MS` logic or add a pulldown, whichever matches your board |
 | Status LED | **GPIO8** | onboard blue LED on most Super Mini boards, active-LOW |
 
 GPIO2/8/9 are strapping pins on the C3 — GPIO8 is reused here only as an
@@ -71,15 +67,17 @@ receiving in pieces — **your mobile app needs to implement the same
 | 0x04 | READ_INPUT_REG | START(2) QTY(2) |
 | 0x06 | WRITE_SINGLE_REG | ADDR(2) DATA(2) |
 | 0x10 | WRITE_MULTI_REG | START(2) QTY(2) BYTECOUNT(1) DATA(2×QTY) |
-| 0x31 | WRITE_SINGLE_INP | ADDR(2) DATA(2) — debug/bench only |
 | 0x33 | WRITE_BIT_MASK | ADDR(2) BITPOS(1) BITVAL(1) |
 | 0x34 | TOGGLE_BIT | ADDR(2) BITPOS(1) 0x00 |
 | 0xFE | PING | DATA(2), send 0xFFFF to get a pong back |
 | 0xFF | RESTART | 0xFF to trigger reboot |
 
+WRITE_MULTI_REG stores the values that are really in the frame; the reply's quantity says how many that were.
+
 All frames end with a 2-byte Modbus CRC16 (same algorithm as before).
 `OTA_START/DATA/END/ABORT` (0x80-0x83) update the firmware over BLE, see
-`src/ota_ble.cpp` and `test_ota.py`.
+`src/ota_ble.cpp` and `test_ota.py`. The strip is dark while an update is being received; if no data arrives
+for 15 s the animation resumes. An image with missing data is refused.
 
 ## Register map
 
@@ -88,13 +86,13 @@ All frames end with a 2-byte Modbus CRC16 (same algorithm as before).
 | idx | name | meaning |
 |---|---|---|
 | 0 | `hold_bits0` | bit0 `manualMode`, bit1 `audioEnable` |
-| 1 | `selectedMode` | forced mode when `manualMode`=1 |
+| 1 | `selectedMode` | forced mode when `manualMode`=1. Writing it sets `manualMode`. Unknown modes are ignored |
 | 2 | `frameInterval` | base animation speed (ms) |
-| 3 | `modeDuration` | auto-cycle duration (×100ms) |
+| 3 | `modeDuration` | auto-cycle duration (×100ms). Auto-cycle skips the static and custom modes |
 | 4-5 | `colorHigh/colorLow` | static color 1 (R in low byte of `colorHigh`; G high byte / B low byte of `colorLow`) |
 | 6 | `brightness` | 0-255 |
 | 7-8 | `colorHigh2/colorLow2` | static color 2, same packing |
-| 9 | `audioModeMask` | bit N = mode N is audio-reactive |
+| 9 | `audioModeMask` | bit N = mode N is audio-reactive, bit 15 = mode 15 and all later ones. 0 = every mode |
 | 10 | `audioGain` | percent, 100 = 1× |
 | 11 | `audioNoiseFloor` | ADC counts (0-4095) treated as silence |
 | 12 | `audioAttackMs` | envelope attack time constant |
@@ -108,7 +106,7 @@ All frames end with a 2-byte Modbus CRC16 (same algorithm as before).
 | 32-631 | custom pixels | two per LED: R in the low byte, then G high byte / B low byte |
 | 632-1023 | — | unused |
 
-A write response carries the value now stored, so a rejected `ledCount` shows
+A write response carries the value now stored, so a rejected `ledCount` or `selectedMode` shows
 up as the old value. Firmware without this register reports 0 for it.
 
 ### Input (`u16_input[]`, size 8) — read-only status
@@ -119,13 +117,20 @@ up as the old value. Firmware without this register reports 0 for it.
 | 1-2 | `uptimeLow/High` | seconds since boot, 32-bit split |
 | 3 | `bleConnStatus` | 0/1 |
 | 4 | `audioLevelRaw` | smoothed envelope (debug/tuning) |
-| 5 | `input_bits0` | bit0 `audioGate` (1 = sound present) |
+| 5 | `input_bits0` | bit0 `audioGate` (1 = sound present), bit1 `otaUpdating` |
+| 6 | `modeCount` | number of modes in this firmware; 0 in 0.1.1 and older, which have 14 |
 
-`Mode` enum (0-based): `RAINBOW_CYCLE, COMET, WAVES, COLOR_WIPE,
+`Mode` enum (0-based, `src/led_config.h`): `RAINBOW_CYCLE, COMET, WAVES, COLOR_WIPE,
 FAST_SWEEP, DUAL_COMET, METEOR_RAIN, PULSE_TRAILS, RADAR,
-SPECTRUM_PHASE, COLOR_MIX_WAVES` (11 modes, indices 0-10), then
-`STATIC1`=11, `STATIC2`=12, `CUSTOM_PIXELS`=13. Set the corresponding bit in
-`audioModeMask` for any of these you want audio-reactive.
+SPECTRUM_PHASE, COLOR_MIX_WAVES` (0-10), `STATIC1`=11, `STATIC2`=12, `CUSTOM_PIXELS`=13, then the Christmas modes:
+
+| Mode | Name | Looks like |
+|---|---|---|
+| 14 | `CHRISTMAS_GOLD` | dim amber glow, single LEDs sparkle in gold and warm white |
+| 15 | `CHRISTMAS_VINTAGE` | red, green, blue, amber and warm white bulbs, each dimming on its own |
+| 16 | `CHRISTMAS_CANDY` | four red, four white, gliding along the strip |
+
+The numbers are saved in flash and used by the app: only append new modes. The colours are in `src/christmas.h`.
 
 ## Audio behaviour recap
 
@@ -133,10 +138,9 @@ SPECTRUM_PHASE, COLOR_MIX_WAVES` (11 modes, indices 0-10), then
   (`audioAttackMs`/`audioDecayMs`), then noise-floor-subtracted and
   gain-scaled, and mapped into the `[speedMultMin, speedMultMax]`
   percent range.
-- The PC817 gate on GPIO1 latches "sound present" for 300ms after the
-  last HIGH pulse (`AUDIO_GATE_HOLD_MS` in `audio.cpp`) so it doesn't
-  flicker between beats.
-- When there's no sound (gate low), `audioEnable` is off, or the
+- "Sound present" is decided in software: the envelope must be 50 counts above `audioNoiseFloor`. It stays
+  latched for 300ms (`AUDIO_GATE_HOLD_MS` in `audio.cpp`) so it doesn't flicker between beats.
+- When there's no sound, `audioEnable` is off, or the
   running mode isn't flagged in `audioModeMask`, speed reverts to
   the normal `frameInterval` — as agreed.
 
@@ -144,7 +148,8 @@ SPECTRUM_PHASE, COLOR_MIX_WAVES` (11 modes, indices 0-10), then
 
 `u16_hold[]` is saved to NVS as a raw byte blob (`Preferences`,
 namespace `ledcfg`, key `hold`) whenever a register write lands,
-debounced by 1s so rapid slider drags in the app don't hammer flash.
+debounced by 1s so rapid slider drags in the app don't hammer flash. A failed
+write is retried up to 5 times, 10s apart. Pending changes are saved before a restart command or OTA reboot.
 On load, registers missing from a shorter blob get their defaults, and a
 `ledCount` outside 1-300 (older firmware saved 0) becomes 120.
 

@@ -26,8 +26,6 @@ uint16_t buildResponseWriteMulti(uint8_t id, uint8_t func, uint16_t start, uint1
 uint16_t buildResponseWriteBit(uint8_t id, uint8_t func, uint16_t addr, uint16_t data,
                                 uint8_t* outBuf, uint16_t outBufSize);
 
-uint16_t buildHeartbeat(uint8_t id, uint8_t* outBuf, uint16_t outBufSize);
-
 
 // ---- Function codes ---------------------------------------------------
 #define                 READ_COILS                          0x01
@@ -38,15 +36,11 @@ uint16_t buildHeartbeat(uint8_t id, uint8_t* outBuf, uint16_t outBufSize);
 #define                 WRITE_SINGLE_REG                     0x06
 #define                 WRITE_MULTI_COIL                     0x0F
 #define                 WRITE_MULTI_REG                      0x10
-#define                 WRITE_SINGLE_INP                     0x31        // Custom: write single input register
-#define                 WRITE_MULTI_INP                      0x32        // Custom: write multiple input registers
 #define                 WRITE_BIT_MASK                       0x33        // Custom: set/clear one bit in a register
 #define                 TOGGLE_BIT                            0x34        // Custom: toggle one bit in a register
-#define                 HEARTBEAT                             0xFD        // Custom: heartbeat
 #define                 PING                                  0xFE        // Custom: ping
 #define                 RESTART                               0xFF        // Custom: restart
-// OTA_START/OTA_DATA/OTA_END (0x80-0x82) reserved for a future BLE OTA feature - not implemented yet.
-#define                 OTA_START                           0x80        // เริ่มต้น (ส่งขนาดไฟล์ + CRC32 รวม)
+#define                 OTA_START                           0x80        // เริ่มต้น (ส่งขนาดไฟล์)
 #define                 OTA_DATA                            0x81        // ส่งข้อมูล Chunk
 #define                 OTA_END                             0x82        // จบกระบวนการและตรวจสอบ
 #define                 OTA_ABORT                           0x83        // ยกเลิกกลางคัน

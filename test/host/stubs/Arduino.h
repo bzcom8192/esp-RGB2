@@ -19,9 +19,11 @@ inline void delay(uint32_t) {}
 inline void pinMode(int, int) {}
 inline void digitalWrite(int, int) {}
 inline int digitalRead(int) { return 0; }
+extern int fakeAdc;
+inline int analogRead(int) { return fakeAdc; }
+inline void analogReadResolution(int) {}
 inline void randomSeed(uint32_t) {}
 inline uint32_t esp_random() { return 4; }
-inline long map(long x, long a, long b, long c, long d) { return (x - a) * (d - c) / (b - a) + c; }
 struct FakeEsp { int restarts = 0; void restart() { restarts++; } };
 extern FakeEsp ESP;
 struct FakeSerial {

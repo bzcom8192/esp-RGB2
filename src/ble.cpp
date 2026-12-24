@@ -5,12 +5,10 @@
 #include "variable.h"
 #include "protocol.h"
 #include "ota_ble.h"
-#include "main.h"
 
 // Force debug logs for BLE transport
 // #define __DEBUG
 // #define __DEBUG_FRAME
-// #define __DEBUG_WRITE
 
 // ---------------------------------------------------------------------
 // Wire framing for BLE writes/notifies
@@ -18,12 +16,21 @@
 static NimBLEServer*         pServer       = nullptr;
 static NimBLECharacteristic* pCharWrite    = nullptr;
 static NimBLECharacteristic* pCharNotify   = nullptr;
-static bool     connected        = false;
+static volatile bool connected   = false;       // read by loop()
 static uint16_t currentMtu       = 23;      // ATT default until negotiated otherwise
 static uint32_t idleSinceMs      = 0;       // since when we are neither connected nor advertising
 #define ADV_RESTART_DELAY_MS      1000
 
-// --- inbound (write) reassembly state ---
+// Restart asked for by a client. loop() carries it out, after saving pending settings.
+static volatile bool     restartPending = false;
+static volatile uint32_t restartAtMs    = 0;
+
+static void requestRestart(uint32_t delayMs) {
+    restartAtMs    = millis() + delayMs;    // leaves time for the reply to go out
+    restartPending = true;
+}
+
+// --- inbound (write) reassembly state, BLE task only ---
 static uint8_t  rxBuf[PROTOCOL_MAX_FRAME];
 static uint16_t rxExpectedLen    = 0;
 static uint16_t rxCollectedLen   = 0;
@@ -40,10 +47,9 @@ static void notifyFrame(const uint8_t* frame, uint16_t len) {
     if (!pCharNotify || !connected) return;
     if (len == 0 || len > 255) return;
 
-    uint16_t maxPayload = (currentMtu > 3) ? (currentMtu - 3) : 20;
-    if (maxPayload < 2) maxPayload = 2;
-
-    uint8_t chunk[247];
+    uint16_t maxPayload = (currentMtu >= 23) ? (currentMtu - 3) : 20;
+    uint8_t chunk[244];     // payload of the MTU we offer (247)
+    if (maxPayload > sizeof(chunk)) maxPayload = sizeof(chunk);
     uint16_t sent = 0;
     uint16_t firstChunkPayload = min((uint16_t)(len), (uint16_t)(maxPayload - 1));
 
@@ -116,7 +122,10 @@ class WriteCallbacks : public NimBLECharacteristicCallbacks {
         Serial.printf("\n");
         #endif
 
-        rxLastActivityMs = millis();
+        // The rest of a frame that never came must not be glued to the next one
+        uint32_t nowMs = millis();
+        if (rxCollecting && nowMs - rxLastActivityMs > RX_REASSEMBLY_TIMEOUT_MS) rxCollecting = false;
+        rxLastActivityMs = nowMs;
 
         if (!rxCollecting) {
             uint16_t totalLen = data[0];
@@ -168,8 +177,15 @@ class WriteCallbacks : public NimBLECharacteristicCallbacks {
 // ---------------------------------------------------------------------
 // Protocol dispatch
 // ---------------------------------------------------------------------
+static void storeHold(uint16_t addr, uint16_t value) {
+    uint16_t stored = acceptHoldWrite(addr, value, u16_hold[addr]);
+    u16_hold[addr] = stored;
+    if (stored == value) onHoldingRegistersWritten(addr, 1);    // a rejected value changes nothing
+}
+
 static void handleFrame(const uint8_t* frame, uint16_t len) {
     if (len < 4) return;
+    if (restartPending) return;     // e.g. a new update must not overwrite the one just activated
 
     uint8_t id   = frame[0];
     uint8_t func = frame[1];
@@ -220,62 +236,26 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             uint16_t addr = ((uint16_t)frame[2] << 8) | frame[3];
             uint16_t data = ((uint16_t)frame[4] << 8) | frame[5];
             if (addr >= HOLD_REG_SIZE) return;
-            u16_hold[addr] = acceptHoldWrite(addr, data, u16_hold[addr]);
-            onHoldingRegistersWritten(addr, 1);
+            storeHold(addr, data);
             // Echo what is stored, so a rejected value is visible to the client
             outLen = buildResponseWriteSingle(id, func, addr, u16_hold[addr], outBuf, sizeof(outBuf));
             break;
         }
-                case WRITE_MULTI_REG: {
-            if (len < 8) {
-                #ifdef __DEBUG_WRITE
-                Serial.printf("[BLE] WRITE_MULTI dropped: len < 8 (len=%d)\n", len);
-                #endif
-                return;
-            }
-
+        case WRITE_MULTI_REG: {
+            // Frame: [ID][FUNC][START(2)][QTY(2)][BYTECOUNT(1)][DATA(2*QTY)][CRC(2)]
+            if (len < 9) return;
             uint16_t start = ((uint16_t)frame[2] << 8) | frame[3];
             uint16_t qty   = ((uint16_t)frame[4] << 8) | frame[5];
+            if ((uint32_t)start + qty > HOLD_REG_SIZE) return;
 
-            // 🔥 เพิ่มบรรทัดนี้: อ่าน Byte Count (แต่ไม่จำเป็นต้องใช้ถ้าเราเชื่อ Qty)
-            // uint8_t byteCount = frame[6];
-
-            #ifdef __DEBUG_WRITE
-            Serial.printf("[BLE] WRITE_MULTI received: start=%d, qty=%d, len=%d\n", start, qty, len);
-            #endif
-
-            if ((uint32_t)start + qty > HOLD_REG_SIZE) {
-                #ifdef __DEBUG_WRITE
-                Serial.printf("[BLE] WRITE_MULTI dropped: start+qty (%d) > HOLD_REG_SIZE (%d)\n",
-                              start + qty, HOLD_REG_SIZE);
-                #endif
-                return;
-            }
-
-            // 🔥 แก้ไขตรงนี้: เปลี่ยนจาก index = 6 เป็น index = 7 เพื่อข้าม Byte Count
-            uint16_t index = 7;
-            uint16_t writtenCount = 0;
-
+            // Store and report only the values that are really in the frame
+            uint16_t present = (len - 9) / 2;
+            if (qty > present) qty = present;
+            if (qty == 0) return;
             for (uint16_t i = 0; i < qty; i++) {
-                // ตรวจสอบว่าข้อมูลยังอยู่ในเฟรมไหม (หักลบ Header 1 + CRC 2 ออก)
-                if (index + 1 >= len - 2) {
-                    #ifdef __DEBUG_WRITE
-                    Serial.printf("[BLE] WRITE_MULTI break early at i=%d\n", i);
-                    #endif
-                    break;
-                }
-
-                uint16_t value = ((uint16_t)frame[index] << 8) | frame[index + 1];
+                uint16_t value = ((uint16_t)frame[7 + i * 2] << 8) | frame[8 + i * 2];
                 u16_hold[start + i] = acceptHoldWrite(start + i, value, u16_hold[start + i]);
-
-                index += 2;
-                writtenCount++;
             }
-
-            #ifdef __DEBUG_WRITE
-            Serial.printf("[BLE] Calling onHoldingRegistersWritten(%d, %d) - Written: %d\n", start, qty, writtenCount);
-            #endif
-
             onHoldingRegistersWritten(start, qty);
             outLen = buildResponseWriteMulti(id, func, start, qty, outBuf, sizeof(outBuf));
             break;
@@ -289,8 +269,7 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             uint16_t value = u16_hold[addr];
             if (bitVal) value |= (1 << bitPos);
             else        value &= ~(1 << bitPos);
-            u16_hold[addr] = acceptHoldWrite(addr, value, u16_hold[addr]);
-            onHoldingRegistersWritten(addr, 1);
+            storeHold(addr, value);
             outLen = buildResponseWriteBit(id, func, addr, u16_hold[addr], outBuf, sizeof(outBuf));
             break;
         }
@@ -299,21 +278,12 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             uint16_t addr   = ((uint16_t)frame[2] << 8) | frame[3];
             uint8_t  bitPos = frame[4];
             if (addr >= HOLD_REG_SIZE || bitPos > 15) return;
-            u16_hold[addr] = acceptHoldWrite(addr, u16_hold[addr] ^ (1 << bitPos), u16_hold[addr]);
-            onHoldingRegistersWritten(addr, 1);
+            storeHold(addr, u16_hold[addr] ^ (1 << bitPos));
             outLen = buildResponseWriteBit(id, func, addr, u16_hold[addr], outBuf, sizeof(outBuf));
             break;
         }
-        case WRITE_SINGLE_INP: {
-            if (len < 8) return;
-            uint16_t addr = ((uint16_t)frame[2] << 8) | frame[3];
-            uint16_t data = ((uint16_t)frame[4] << 8) | frame[5];
-            if (addr >= INPUT_REG_SIZE) return;
-            u16_input[addr] = data;
-            outLen = buildResponseWriteSingle(id, func, addr, data, outBuf, sizeof(outBuf));
-            break;
-        }
         case PING: {
+            if (len < 6) return;
             uint16_t data = ((uint16_t)frame[2] << 8) | frame[3];
             if (data == 0xFFFF) {
                 outLen = buildResponseWriteSingle(id, func, 0, 0xFFFF, outBuf, sizeof(outBuf));
@@ -321,10 +291,9 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             break;
         }
         case RESTART: {
-            if (len >= 3 && frame[2] == 0xFF) {
+            if (len >= 5 && frame[2] == 0xFF) {
                 notifyFrame(frame, len);
-                delay(100);
-                ESP.restart();
+                requestRestart(100);
             }
             return;
         }
@@ -338,7 +307,6 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             if (getOtaState() != OTA_IDLE) {
                 otaAbort();
             }
-            stopAllAnimations();
             bool success = otaStart(size);
             outLen = buildResponseWriteSingle(id, func, 0, success ? 1 : 0, outBuf, sizeof(outBuf));
             break;
@@ -363,10 +331,7 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             outLen = buildResponseWriteSingle(id, func, 0, success ? 1 : 0, outBuf, sizeof(outBuf));
             if (outLen > 0) {
                 notifyFrame(outBuf, outLen);
-                if (success) {
-                    delay(500);
-                    ESP.restart();
-                }
+                if (success) requestRestart(500);
             }
             return;
         }
@@ -435,13 +400,6 @@ void bleSetup() {
 }
 
 void bleLoop() {
-    if (rxCollecting && (millis() - rxLastActivityMs > RX_REASSEMBLY_TIMEOUT_MS)) {
-        #ifdef __DEBUG
-        Serial.println("[BLE] RX: Fragment timeout. Dropping partial frame.");
-        #endif
-        rxCollecting = false;
-    }
-
     // Safety net: startAdvertising() in onDisconnect can fail, which would leave the device
     // unreachable until the next reset.
     if (pServer->getConnectedCount() > 0 || NimBLEDevice::getAdvertising()->isAdvertising()) {
@@ -454,4 +412,8 @@ void bleLoop() {
 
 bool bleIsConnected() {
     return connected;
+}
+
+bool bleRestartDue() {
+    return restartPending && (int32_t)(millis() - restartAtMs) >= 0;
 }

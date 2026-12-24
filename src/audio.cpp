@@ -2,8 +2,6 @@
 #include "variable.h"
 #include <math.h>
 
-#define __DEBUG
-
 // --- tuning that isn't exposed as a register ---
 #define AUDIO_SAMPLE_INTERVAL_MS   5        // ~200 Hz envelope sampling
 #define AUDIO_GATE_HOLD_MS         300      // keep "sound present" latched this long after envelope drops
@@ -13,14 +11,10 @@ static uint32_t lastSampleMs = 0;
 static uint32_t lastGateActiveMs = 0;
 static float envelope = 0.0f;
 
-// 🔥 ตัวแปรสำหรับควบคุมการพิมพ์ Debug ไม่ให้ถี่เกินไป
-static uint32_t lastAudioDebugMs = 0;
-
 void audioInit() {
     analogReadResolution(12);
     lastSampleMs = millis();
     lastGateActiveMs = 0;
-    lastAudioDebugMs = 0;
     envelope = 0.0f;
 }
 
@@ -53,57 +47,13 @@ void audioUpdate() {
 
     bool gateActive = (now - lastGateActiveMs) < AUDIO_GATE_HOLD_MS;
     set_audioGate(gateActive);
-
-    // 🔥 DEBUG: พิมพ์ค่าออกมาเฉพาะตอน Gate เปิด (มีเสียง) และพิมพ์ไม่เกิน 1 ครั้งต่อวินาที
-    // #ifdef __DEBUG
-    // if (gateActive && get_audioEnable() && (now - lastAudioDebugMs > 1000)) {
-    //     lastAudioDebugMs = now;
-
-    //     float level = envelope - noiseFloor;
-    //     if (level < 0.0f) level = 0.0f;
-
-    //     float range = ADC_MAX_COUNTS - noiseFloor;
-    //     if (range < 1.0f) range = 1.0f;
-
-    //     float ratio = level / range;
-    //     float gain = (u16_audioGain > 0) ? (u16_audioGain / 100.0f) : 1.0f;
-    //     ratio *= gain;
-    //     if (ratio > 1.0f) ratio = 1.0f;
-
-    //     float minPct = u16_speedMultMin > 0 ? u16_speedMultMin : 100;
-    //     float maxPct = u16_speedMultMax > 0 ? u16_speedMultMax : 100;
-    //     if (maxPct < minPct) maxPct = minPct;
-
-    //     float pct = minPct + ratio * (maxPct - minPct);
-    //     float finalSpeed = pct / 100.0f;
-
-    //     Serial.printf("[AUDIO_DEBUG] Env: %5.1f | NF: %4.0f | Level: %5.1f | Ratio: %.2f | Gain: %.2fx | Speed: %.2fx (Min:%.0f%%, Max:%.0f%%)\n",
-    //                   envelope, noiseFloor, level, ratio, gain, finalSpeed, minPct, maxPct);
-    // }
-    // #endif
 }
 
 float audioGetSpeedMultiplier(uint8_t currentMode) {
-    if (!get_audioEnable()) {
-        // #ifdef __DEBUG
-        // Serial.printf("get_audioEnable: %u\n", get_audioEnable());
-        // #endif
-        return 1.0f;
-    }
-    // if (!isAudioReactiveForMode(currentMode)) {
-    //     // #ifdef __DEBUG
-    //     // Serial.printf("isAudioReactiveForMode: %u\n", isAudioReactiveForMode(currentMode));
-    //     // #endif
-    //     return 1.0f;
-    // }
-    if (!get_audioGate()) {
-        // #ifdef __DEBUG
-        // Serial.printf("get_audioGate: %u\n", get_audioGate());
-        // #endif
-        return 1.0f;   // no sound -> back to normal speed
-    }
+    if (!get_audioEnable()) return 1.0f;
+    if (!audioMaskCovers(u16_audioModeMask, currentMode)) return 1.0f;
+    if (!get_audioGate()) return 1.0f;   // no sound -> back to normal speed
 
-    // การคำนวณเดียวกันกับใน Debug ด้านบน เพื่อให้แน่ใจว่าค่าตรงกัน
     float noiseFloor = (float)u16_audioNoiseFloor;
     float level = envelope - noiseFloor;
     if (level < 0.0f) level = 0.0f;

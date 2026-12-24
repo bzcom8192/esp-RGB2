@@ -4,6 +4,7 @@
 #include "../../src/protocol.cpp"
 #include "../../src/ota_ble.cpp"
 #include "../../src/ble.cpp"
+#include "../../src/audio.cpp"
 #include "../../src/main.cpp"
 
 uint32_t fakeMillis = 1;
@@ -16,9 +17,8 @@ int failAllocations = 0;
 NimBLEServer fakeServer;
 NimBLEAdvertising fakeAdvertising;
 bool failAdvertising = false;
-void audioInit() {}
-void audioUpdate() {}
-float audioGetSpeedMultiplier(uint8_t) { return 1.0f; }
+bool failNvs = false;
+int nvsWrites = 0, showCount = 0, fakeAdc = 0;
 
 static int checks = 0, failures = 0;
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
@@ -90,6 +90,25 @@ static void testLoadAndMigration() {
     fakeNvs.assign(10, 0xAA);
     loadConfig();
     CHECK(u16_ledCount == 120 && u16_brightness == 128 && u16_selectedMode == 0);
+
+    // Every mode number 0.1.1 could save still means the same; brightness 0 stays 0
+    const Mode oldModes[14] = {RAINBOW_CYCLE, COMET, WAVES, COLOR_WIPE, FAST_SWEEP, DUAL_COMET, METEOR_RAIN,
+                               PULSE_TRAILS, RADAR, SPECTRUM_PHASE, COLOR_MIX_WAVES, STATIC1, STATIC2, CUSTOM_PIXELS};
+    old[18] = 200;
+    old[6] = 0;
+    for (int m = 0; m < 14; m++) {
+        CHECK(oldModes[m] == m);
+        old[1] = m;
+        fakeNvs.assign((uint8_t*)old, (uint8_t*)old + sizeof(old));
+        loadConfig();
+        CHECK(u16_selectedMode == m && u16_ledCount == 200 && u16_brightness == 0);
+    }
+    for (uint16_t bad : {(uint16_t)MODE_COUNT, (uint16_t)65535}) {
+        old[1] = bad;
+        fakeNvs.assign((uint8_t*)old, (uint8_t*)old + sizeof(old));
+        loadConfig();
+        CHECK(u16_selectedMode == CUSTOM_PIXELS);
+    }
 }
 
 static void testLedCountOverBle() {
@@ -173,6 +192,254 @@ static void testReconnect() {
     CHECK(readReg(18) == u16_ledCount);
 }
 
+static int level(uint32_t c) { return (c >> 16) + ((c >> 8) & 0xFF) + (c & 0xFF); }
+static bool rgbIs(Rgb c, int r, int g, int b) { return c.r == r && c.g == g && c.b == b; }
+
+static void testChristmasColours() {
+    CHECK(CHRISTMAS_GOLD == 14 && CHRISTMAS_VINTAGE == 15 && CHRISTMAS_CANDY == 16);
+
+    int goldFlares = 0, whiteFlares = 0, dimmest = 999, dimBulbs = 0, brightBulbs = 0, biggestStep = 0;
+    const int frames = 2000;
+    for (int i = 0; i < 200; i++) {
+        Rgb prevG = xmasGold(i, 0), prevV = xmasVintage(i, 0);
+        for (int f = 1; f < frames; f++) {
+            Rgb g = xmasGold(i, f), v = xmasVintage(i, f);
+            CHECK(g.r >= g.g && g.g >= g.b);            // always a warm tone
+            dimmest = std::min<int>(dimmest, g.r);
+            if (g.r > 200) (g.b > 60 ? whiteFlares : goldFlares)++;
+            int peak = std::max({v.r, v.g, v.b});
+            dimBulbs += peak < 60;
+            brightBulbs += peak > 150;
+            biggestStep = std::max({biggestStep, abs(g.r - prevG.r), abs(v.r - prevV.r), abs(v.b - prevV.b)});
+            prevG = g; prevV = v;
+        }
+    }
+    const int samples = 200 * frames;
+    CHECK(dimmest >= 20);                               // the base glow never goes out
+    CHECK(goldFlares > samples / 200 && whiteFlares > samples / 200);
+    CHECK(goldFlares + whiteFlares < samples / 10);     // sparkles are the exception
+    CHECK(dimBulbs > samples / 50 && brightBulbs > samples / 2);
+    CHECK(biggestStep <= 40);                           // fades, no hard flicker
+
+    // Neighbours twinkle independently
+    int together = 0;
+    for (int i = 0; i + 1 < 200; i++) together += abs((int)xmasTwinkle(i, 500).pulse - (int)xmasTwinkle(i + 1, 500).pulse) < 8;
+    CHECK(together < 60);
+
+    // Vintage: five bulb colours in a fixed order
+    for (int f = 0; f < 500; f += 50) {
+        Rgb r = xmasVintage(0, f), g = xmasVintage(1, f), b = xmasVintage(2, f);
+        CHECK(r.r > r.g && r.r > r.b && g.g > g.r && g.g > g.b && b.b > b.r && b.b > b.g);
+    }
+
+    // Candy: exactly four red, four white, and the same picture one LED further four frames later
+    for (int i = 0; i < 300; i++) {
+        Rgb c = xmasCandy(i, 0);
+        // the last LED of a stripe is pure too when the stripes are aligned with the LEDs
+        CHECK(i % 8 < 4 ? rgbIs(c, 230, 0, 0) : rgbIs(c, 200, 160, 120));
+        Rgb later = xmasCandy(i + 1, 4);
+        CHECK(rgbIs(later, c.r, c.g, c.b));
+    }
+    // The frame counter may wrap without a visible jump
+    for (int i = 0; i < 40; i++) {
+        Rgb a = xmasCandy(i, 0xFFFFFFFFu), b = xmasCandy(i, 0);
+        CHECK(abs(a.g - b.g) <= 41);
+        CHECK(abs((int)xmasTwinkle(i, 0xFFFFFFFFu).pulse - (int)xmasTwinkle(i, 0).pulse) <= 24);
+    }
+}
+
+static void testChristmasOnTheStrip() {
+    writeReg(18, 200);
+    writeReg(6, 128);
+    writeReg(2, 30);
+    for (int m : {CHRISTMAS_GOLD, CHRISTMAS_VINTAGE, CHRISTMAS_CANDY}) {
+        CHECK(writeReg(1, m) == m);
+        runFrames(3);
+        CHECK(mode == m && u16_activeMode == m && get_manualMode());
+        CHECK(litFrom(0) == 200);
+        long full = 0, dim = 0;
+        for (int i = 0; i < 200; i++) full += level(wire[i]);
+        writeReg(6, 32);                                // brightness applies
+        runFrames(1);
+        for (int i = 0; i < 200; i++) dim += level(wire[i]);
+        CHECK(dim > 0 && dim < full / 2);
+        writeReg(6, 128);
+        int before = showCount;                         // so does speed
+        writeReg(2, 200);
+        runFrames(25);
+        CHECK(showCount - before >= 3 && showCount - before <= 6);
+        writeReg(2, 30);
+    }
+    // Saved and restored like any other mode
+    fakeMillis += 2000; loop();
+    loadConfig();
+    CHECK(u16_selectedMode == CHRISTMAS_CANDY && u16_ledCount == 200);
+    // Unknown modes are refused and change nothing
+    CHECK(writeReg(1, MODE_COUNT) == CHRISTMAS_CANDY && writeReg(1, 65535) == CHRISTMAS_CANDY);
+    CHECK(word(request({1, READ_INPUT_REG, 0, 0, 0, 8}), 7 + 12) == MODE_COUNT);
+    // The poll app 1.1 sends
+    CHECK(request({1, READ_INPUT_REG, 0, 0, 0, 6}).size() == 1 + 6 + 12 + 2);
+}
+
+static void testAutoCycle() {
+    writeReg(1, RADAR);
+    writeReg(3, 10);                                    // 1 s per mode
+    request({1, WRITE_BIT_MASK, 0, 0, 0, 0});           // manual off
+    std::vector<int> seen;
+    for (int i = 0; i < 40 * 25; i++) {
+        runFrames(1);
+        if (seen.empty() || seen.back() != u16_activeMode) seen.push_back(u16_activeMode);
+    }
+    CHECK(seen.size() > 20);
+    for (int m : seen) CHECK(m != STATIC1 && m != STATIC2 && m != CUSTOM_PIXELS);
+    for (int m : {0, 10, 14, 15, 16}) CHECK(std::count(seen.begin(), seen.end(), m) >= 1);
+    CHECK(!get_manualMode());
+    writeReg(3, 100);
+}
+
+static void testAudio() {
+    CHECK(audioMaskCovers(0xFFFF, 0) && audioMaskCovers(0xFFFF, CHRISTMAS_CANDY));
+    CHECK(audioMaskCovers(0, 5));
+    CHECK(audioMaskCovers(1 << 5, 5) && !audioMaskCovers(1 << 5, 6));
+    CHECK(audioMaskCovers(0x8000, 15) && audioMaskCovers(0x8000, 16) && !audioMaskCovers(0x8000, 14));
+
+    // What the app sends when the switch is turned on
+    request({1, WRITE_BIT_MASK, 0, 0, 1, 1});
+    writeReg(9, 0xFFFF);
+    fakeAdc = 4000;
+    for (int m = 0; m < MODE_COUNT; m++) {
+        writeReg(1, m);
+        runFrames(20);
+        CHECK(audioGetSpeedMultiplier(m) > 2.0f);
+    }
+    writeReg(9, 1 << COMET);
+    CHECK(audioGetSpeedMultiplier(COMET) > 2.0f && audioGetSpeedMultiplier(RADAR) == 1.0f);
+
+    // Custom Pixels pulses with the sound; the next mode gets the normal brightness back
+    writeReg(9, 0xFFFF);
+    writeReg(6, 128);
+    writeReg(1, CUSTOM_PIXELS);
+    runFrames(20);
+    CHECK(strip.brightness > 200);
+    writeReg(1, CHRISTMAS_GOLD);
+    runFrames(2);
+    CHECK(strip.brightness == 129);
+    request({1, WRITE_BIT_MASK, 0, 0, 1, 0});
+    writeReg(9, 0);
+    fakeAdc = 0;
+    runFrames(60);
+}
+
+static void testUnchangedFramesAreNotResent() {
+    writeReg(4, 0x40);
+    writeReg(1, STATIC1);
+    runFrames(5);
+    int before = showCount;
+    runFrames(100);                                     // 4 s
+    CHECK(showCount - before >= 3 && showCount - before <= 4);
+    before = showCount;
+    writeReg(4, 0x60);
+    runFrames(1);
+    CHECK(showCount == before + 1 && litFrom(0) == u16_ledCount);
+}
+
+// The integer waves must look like the floating-point ones they replaced (code of 0.1.1).
+// Must run before anything else draws these modes: both versions start at frame 1.
+static void testWavesMatchFloatVersion() {
+    const int n = 200;
+    writeReg(18, n);
+    writeReg(6, 255);
+    runFrames(1);
+    int worst = 0;
+    for (int m : {WAVES, SPECTRUM_PHASE, COLOR_MIX_WAVES}) {
+        for (int frame = 1; frame <= 600; frame++) {
+            u8_wheelPos += 2;
+            if (m == WAVES) fxWaves(); else if (m == SPECTRUM_PHASE) fxSpectrumPhase(); else fxColorMixWaves();
+            int t = (m == SPECTRUM_PHASE ? 1 : 2) * frame;
+            for (int i = 0; i < n; i++) {
+                float x = (float)i / n;
+                int r, g, b;
+                if (m == WAVES) {
+                    float mix = sinf(x * 6.283f * 3 + t * 0.020f) * 0.5f + sinf(x * 6.283f * 7 - t * 0.017f) * 0.3f + sinf(x * 6.283f + t * 0.011f) * 0.2f;
+                    uint32_t c = Wheel((uint8_t)(int)(u8_wheelPos + (mix + 1.0f) * 128.0f));
+                    int boost = (int)((mix + 1.0f) * 35.0f);
+                    r = std::min<int>((c >> 16) + boost, 255); g = std::min<int>(((c >> 8) & 255) + boost, 255); b = std::min<int>((c & 255) + boost, 255);
+                } else {
+                    float k; uint32_t c;
+                    if (m == SPECTRUM_PHASE) {
+                        c = Wheel(u8_wheelPos + i * 3);
+                        k = sinf(t * 0.03f + i * 0.02f) * 0.5f + 0.5f;
+                    } else {
+                        float mm = (sinf(x * 6.283f * 5 + t * 0.018f) + sinf(x * 6.283f * 2 - t * 0.013f)) * 0.5f;
+                        c = Wheel(u8_wheelPos + (uint8_t)((mm + 1.0f) * 120.0f));
+                        k = (sinf(t * 0.01f + x * 6.283f) * 0.5f + 0.5f) * 0.6f + 0.4f;
+                    }
+                    r = (c >> 16) * k; g = ((c >> 8) & 255) * k; b = (c & 255) * k;
+                }
+                uint32_t now = strip.getPixelColor(i);
+                worst = std::max({worst, abs((int)(now >> 16) - r), abs((int)((now >> 8) & 255) - g), abs((int)(now & 255) - b)});
+            }
+        }
+    }
+    printf("integer waves: largest difference to float %d of 255\n", worst);
+    CHECK(worst <= 8);
+    writeReg(6, 128);
+    writeReg(18, 120);
+    runFrames(1);
+}
+
+static void testSaving() {
+    fakeMillis += 20000; loop();
+    int before = nvsWrites;
+    failNvs = true;
+    writeReg(6, 77);
+    for (int i = 0; i < 100; i++) { fakeMillis += 1000; loop(); }
+    CHECK(nvsWrites == before + CONFIG_SAVE_ATTEMPTS);  // retried, but not for ever
+    failNvs = false;
+    writeReg(6, 78);
+    fakeMillis += 1500; loop();
+    CHECK(fakeNvs[12] == 78);
+    before = nvsWrites;
+    for (int i = 0; i < 20; i++) { fakeMillis += 1000; loop(); }
+    CHECK(nvsWrites == before);
+    CHECK(writeReg(6, 0) == 0);
+    runFrames(2);
+    CHECK(litFrom(0) == 0);
+    fakeMillis += 2000; loop();
+    loadConfig();
+    CHECK(u16_brightness == 0);                         // still 0 after a reboot
+    writeReg(6, 128);
+}
+
+static void testProtocolEdges() {
+    // More registers announced than sent: only what arrived is stored and reported
+    uint16_t keep = u16_hold[13];
+    std::string reply = request({1, WRITE_MULTI_REG, 0, 11, 0, 3, 6, 0, 55, 0, 66});
+    CHECK(word(reply, 5) == 2 && u16_hold[11] == 55 && u16_hold[12] == 66 && u16_hold[13] == keep);
+    CHECK(request({1, WRITE_MULTI_REG, 0, 11, 0, 3, 6}).empty());
+    writeReg(11, 0); writeReg(12, 0);
+
+    // The old debug command can no longer touch the status registers
+    CHECK(request({1, 0x31, 0, 5, 0, 2}).empty() && !get_otaUpdating());
+
+    // A frame fragment older than the timeout is dropped when the next frame arrives
+    pCharWrite->value = std::string("\x08\x01\x06", 3);
+    pCharWrite->callbacks->onWrite(pCharWrite);
+    fakeMillis += 3000;
+    CHECK(readReg(18) == u16_ledCount);
+    // A fresh one is continued
+    std::vector<uint8_t> f = {1, READ_HOLD_REG, 0, 18, 0, 1};
+    uint16_t crc = calculateModbusCRC16(f.data(), f.size());
+    f.push_back(crc >> 8); f.push_back(crc & 0xFF);
+    f.insert(f.begin(), 8);
+    pCharNotify->sent.clear();
+    for (size_t i = 0; i < f.size(); i += 4) {
+        pCharWrite->value.assign((const char*)f.data() + i, std::min<size_t>(4, f.size() - i));
+        pCharWrite->callbacks->onWrite(pCharWrite);
+    }
+    CHECK(pCharNotify->sent.size() == 1);
+}
+
 static void testOtaRecovers() {
     const std::vector<uint8_t> start = {1, OTA_START, 0, 0, 16, 0, 0, 0};
     CHECK(word(request(start), 5) == 1);
@@ -187,17 +454,75 @@ static void testOtaRecovers() {
     request({1, OTA_ABORT});
 }
 
+// The plain 0.1.1 protocol, exactly as app 1.1 sends it.
+static void testOta() {
+    const std::vector<uint8_t> start = {1, OTA_START, 0, 0, 0, 6, 0, 0};
+    request({1, WRITE_BIT_MASK, 0, 0, 1, 1});           // audio on
+    writeReg(1, CHRISTMAS_VINTAGE);
+    runFrames(3);
+    CHECK(litFrom(0) == u16_ledCount);
+
+    // Dark and idle while data arrives
+    CHECK(word(request(start), 5) == 1);
+    runFrames(1);
+    CHECK(litFrom(0) == 0 && get_otaUpdating());
+    int before = showCount;
+    runFrames(50);
+    CHECK(showCount == before);
+    // Aborted: everything is back, audio mode included
+    request({1, OTA_ABORT});
+    runFrames(2);
+    CHECK(litFrom(0) == u16_ledCount && !get_otaUpdating() && get_audioEnable());
+
+    // The client gives up silently: the light returns after the stall time
+    request(start);
+    runFrames(2);
+    CHECK(litFrom(0) == 0);
+    fakeMillis += OTA_STALL_MS;
+    runFrames(2);
+    CHECK(litFrom(0) == u16_ledCount && !get_otaUpdating());
+
+    // An image with missing data is refused
+    request(start);
+    CHECK(request({1, OTA_DATA, 0xE9, 2, 3}).empty());
+    CHECK(word(request({1, OTA_END}), 5) == 0 && !Update.activated);
+    runFrames(2);
+    CHECK(ESP.restarts == 0 && litFrom(0) == u16_ledCount);
+
+    // A complete one is activated, pending settings are saved, then the board restarts
+    request(start);
+    request({1, OTA_DATA, 0xE9, 2, 3});
+    request({1, OTA_DATA, 4, 5, 6});
+    writeReg(6, 99);
+    CHECK(word(request({1, OTA_END}), 5) == 1 && Update.activated);
+    CHECK(request(start).empty() && Update.activated);  // cannot be overwritten any more
+    loop();
+    CHECK(ESP.restarts == 0);
+    fakeMillis += 600;
+    loop();
+    CHECK(ESP.restarts == 1 && fakeNvs[12] == 99);
+}
+
 int main() {
     testLoadAndMigration();
     fakeNvs.clear();
     setup();
     CHECK(fakeAdvertising.active);
     connectClient();
+    testWavesMatchFloatVersion();
     testLedCountOverBle();
     testEveryModeAtEveryCount();
     testCustomModeFromStatic();
     testReconnect();
+    testChristmasColours();
+    testChristmasOnTheStrip();
+    testAutoCycle();
+    testAudio();
+    testUnchangedFramesAreNotResent();
+    testSaving();
+    testProtocolEdges();
     testOtaRecovers();
+    testOta();                                              // last: ends in a restart
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

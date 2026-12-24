@@ -1,23 +1,18 @@
 #include "ota_ble.h"
 
-static OtaState_t _otaState = OTA_IDLE;
-static uint32_t _otaTotalSize = 0;
-
-void otaInit() {
-    _otaState = OTA_IDLE;
-    _otaTotalSize = 0;
-    // ตรวจสอบว่ามีการอัปเดตค้างอยู่หรือไม่ ถ้ามีให้ยกเลิก
-    if (Update.isRunning()) {
-        Update.abort();
-    }
-}
+// Written by the BLE task, read by loop() through otaBusy()
+static volatile OtaState_t _otaState = OTA_IDLE;
+static volatile uint32_t _otaLastDataMs = 0;
 
 OtaState_t getOtaState() {
     return _otaState;
 }
 
-uint32_t getOtaProgress() {
-    return Update.progress();
+bool otaBusy() {
+    if (_otaState != OTA_RECEIVING) return false;
+    // Read before millis(): the BLE task may update it in between, which would look like the past.
+    uint32_t last = _otaLastDataMs;
+    return millis() - last < OTA_STALL_MS;
 }
 
 bool otaStart(uint32_t firmwareSize) {
@@ -31,8 +26,8 @@ bool otaStart(uint32_t firmwareSize) {
         return false;
     }
 
+    _otaLastDataMs = millis();
     _otaState = OTA_RECEIVING;
-    _otaTotalSize = firmwareSize;
     Serial.printf("[OTA] Started. Size: %u bytes\n", firmwareSize);
     return true;
 }
@@ -40,6 +35,7 @@ bool otaStart(uint32_t firmwareSize) {
 bool otaWriteChunk(const uint8_t* data, size_t len) {
     if (_otaState != OTA_RECEIVING) return false;
 
+    _otaLastDataMs = millis();
     size_t written = Update.write(const_cast<uint8_t*>(data), len);
     if (written != len) {
         Serial.printf("[OTA] Write mismatch! Written: %u, Expected: %u\n", written, len);
@@ -53,7 +49,8 @@ bool otaWriteChunk(const uint8_t* data, size_t len) {
 
 bool otaEnd() {
     if (_otaState != OTA_RECEIVING) return false;
-    if (Update.end(true)) {
+    // false: refuse an image with missing data instead of activating whatever has arrived
+    if (Update.end(false)) {
         Serial.println("[OTA] Success! Firmware verified.");
         _otaState = OTA_IDLE;
         return true;

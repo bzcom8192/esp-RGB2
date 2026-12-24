@@ -97,17 +97,3 @@ uint16_t buildResponseWriteBit(uint8_t id, uint8_t func, uint16_t addr, uint16_t
     outBuf[index++] = crc & 0xFF;
     return packetSize;
 }
-
-uint16_t buildHeartbeat(uint8_t id, uint8_t* outBuf, uint16_t outBufSize) {
-    /* ID (1) + FUNC (1) + CRC (2) */
-    uint16_t packetSize = 4;
-    if (packetSize > outBufSize) return 0;
-
-    uint16_t index = 0;
-    outBuf[index++] = id;
-    outBuf[index++] = HEARTBEAT;
-    uint16_t crc = calculateModbusCRC16(outBuf, packetSize - 2);
-    outBuf[index++] = (crc >> 8) & 0xFF;
-    outBuf[index++] = crc & 0xFF;
-    return packetSize;
-}

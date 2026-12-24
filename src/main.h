@@ -4,7 +4,6 @@
 #include <Arduino.h>
 
 void display(void);
-void nextMode(void);
 
 void fxRainbowCycle();
 void fxComet();
@@ -18,13 +17,10 @@ void fxRadar();
 void fxSpectrumPhase();
 void fxColorMixWaves();
 void fxStatic(uint8_t staticIndex);
-void fxCustomPixels(float mult);
+void fxCustomPixels();
 
 void loadConfig();
-void saveConfig();
+bool saveConfig();     // false if the flash write failed
 void counter();
-void stopAllAnimations(void);
-
-float mapFloat(float x, float in_min, float in_max, float out_min, float out_max);
 
 #endif // __MAIN_H__
