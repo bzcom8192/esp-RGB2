@@ -3,8 +3,10 @@
 
 #include <Arduino.h>
 
-// Max frame we ever need to build/parse: header(6) + HOLD_REG_SIZE*2 + crc(2), rounded up.
-#define PROTOCOL_MAX_FRAME       256
+// The length prefix is one byte, so no frame can be longer.
+#define PROTOCOL_MAX_FRAME       255
+// Most registers one read reply can carry: header(6) + 2 per register + crc(2)
+#define PROTOCOL_MAX_READ_REGS   ((PROTOCOL_MAX_FRAME - 8) / 2)
 
 uint16_t calculateModbusCRC16(uint8_t* buffer, uint16_t length);
 

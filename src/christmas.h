@@ -52,6 +52,18 @@ static inline Rgb xmasGold(uint16_t led, uint32_t frame) {
     return xmasBlend(base, (t.dice & 8) ? white : gold, t.pulse);
 }
 
+// At very low brightness the strip's 8-bit scaling, (colour * scale) >> 8, would cut the glow to pure
+// red and then to nothing. Raises a colour just enough to come out as at least (2,1,0).
+// scale = brightness setting + 1. A setting of 0 stays dark; 1 can only reach (1,1,0).
+static inline Rgb xmasKeepLit(Rgb c, uint32_t scale) {
+    uint32_t r = (2 * 256 + scale - 1) / scale, g = (256 + scale - 1) / scale;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (c.r < r) c.r = r;
+    if (c.g < g) c.g = g;
+    return c;
+}
+
 // Red, green, blue, amber and warm white bulbs in turn. In half of its cycles a bulb dims to about
 // 10 %, otherwise it only flickers a little.
 static inline Rgb xmasVintage(uint16_t led, uint32_t frame) {

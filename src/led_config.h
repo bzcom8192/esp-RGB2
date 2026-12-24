@@ -39,6 +39,15 @@ enum Mode : uint8_t {
 };
 
 #define REG_SELECTED_MODE   1
+#define REG_FRAME_INTERVAL  2
+#define REG_MODE_DURATION   3
+
+// Frame interval in ms: the range of the app's slider. 0 and very large values thrash or freeze the strip.
+#define FRAME_INTERVAL_MIN  5
+#define FRAME_INTERVAL_MAX  200
+// Auto-cycle duration in units of 100 ms: 1 second to 1 hour
+#define MODE_DURATION_MIN   10
+#define MODE_DURATION_MAX   36000
 
 // Next mode for auto-cycling. Skips the static and custom modes: they show whatever colours the
 // user stored, which may be black.
@@ -63,12 +72,20 @@ static inline bool ledCountValid(uint16_t count) {
     return count >= LED_COUNT_MIN && count <= LED_COUNT_MAX;
 }
 
-// Value to store when a client writes `value` to register `addr`. An LED count or mode outside
-// the range is rejected by keeping the current one.
-static inline uint16_t acceptHoldWrite(uint16_t addr, uint16_t value, uint16_t current) {
-    if (addr == REG_LED_COUNT && !ledCountValid(value)) return current;
-    if (addr == REG_SELECTED_MODE && value >= MODE_COUNT) return current;
-    return value;
+static inline uint16_t clampReg(uint16_t value, uint16_t low, uint16_t high) {
+    return value < low ? low : value > high ? high : value;
+}
+
+// Checks a value a client wants to store in register `addr`. An LED count or mode outside the
+// range is rejected (false); the two timing registers are moved into their range.
+static inline bool acceptHoldWrite(uint16_t addr, uint16_t& value) {
+    switch (addr) {
+        case REG_LED_COUNT:      return ledCountValid(value);
+        case REG_SELECTED_MODE:  return value < MODE_COUNT;
+        case REG_FRAME_INTERVAL: value = clampReg(value, FRAME_INTERVAL_MIN, FRAME_INTERVAL_MAX); break;
+        case REG_MODE_DURATION:  value = clampReg(value, MODE_DURATION_MIN, MODE_DURATION_MAX); break;
+    }
+    return true;
 }
 
 static inline void setHoldDefaults(uint16_t* hold, size_t count) {
@@ -93,7 +110,9 @@ static inline void setHoldDefaults(uint16_t* hold, size_t count) {
 // A shorter blob from older firmware keeps the defaults for the registers it does not have.
 static inline void finishHoldLoad(uint16_t* hold, size_t count, size_t loadedBytes) {
     if (loadedBytes < HOLD_BLOB_MIN_BYTES) setHoldDefaults(hold, count);
-    if (hold[2] == 0) hold[2] = 30;
+    if (hold[REG_FRAME_INTERVAL] == 0) hold[REG_FRAME_INTERVAL] = 30;
+    acceptHoldWrite(REG_FRAME_INTERVAL, hold[REG_FRAME_INTERVAL]);
+    acceptHoldWrite(REG_MODE_DURATION, hold[REG_MODE_DURATION]);
     if (hold[REG_SELECTED_MODE] >= MODE_COUNT) hold[REG_SELECTED_MODE] = CUSTOM_PIXELS;
     // Older firmware saved 0 here because the register was unused.
     if (!ledCountValid(hold[REG_LED_COUNT])) hold[REG_LED_COUNT] = LED_COUNT_DEFAULT;

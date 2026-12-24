@@ -62,8 +62,7 @@ float audioGetSpeedMultiplier(uint8_t currentMode) {
     if (range < 1.0f) range = 1.0f;
 
     float ratio = level / range;
-    float gain = (u16_audioGain > 0) ? (u16_audioGain / 100.0f) : 1.0f;
-    ratio *= gain;
+    ratio *= u16_audioGain / 100.0f;     // 0 % = no reaction
     if (ratio > 1.0f) ratio = 1.0f;
     if (ratio < 0.0f) ratio = 0.0f;
 

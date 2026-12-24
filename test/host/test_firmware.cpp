@@ -18,6 +18,9 @@ NimBLEServer fakeServer;
 NimBLEAdvertising fakeAdvertising;
 bool failAdvertising = false;
 bool failNvs = false;
+void (*duringNvsWrite)() = nullptr;
+esp_ota_img_states_t fakeImageState = ESP_OTA_IMG_PENDING_VERIFY;
+int imageConfirmations = 0;
 int nvsWrites = 0, showCount = 0, fakeAdc = 0;
 
 static int checks = 0, failures = 0;
@@ -320,10 +323,28 @@ static void testAudio() {
     writeReg(6, 128);
     writeReg(1, CUSTOM_PIXELS);
     runFrames(20);
-    CHECK(strip.brightness > 200);
+    CHECK(strip.getBrightness() == 128);                // loud, but not above the brightness setting
+    fakeAdc = 0;
+    runFrames(100);
+    CHECK(strip.getBrightness() == 25);                 // audioBrightMin, 10 %
+    fakeAdc = 4000;
+    writeReg(6, 0);
+    runFrames(20);
+    CHECK(strip.getBrightness() == 0 && litFrom(0) == 0);
+    writeReg(6, 255);
+    runFrames(20);
+    CHECK(strip.getBrightness() > 200);
+    writeReg(6, 128);
     writeReg(1, CHRISTMAS_GOLD);
     runFrames(2);
     CHECK(strip.brightness == 129);
+
+    // Gain 0 % means no reaction, not 100 %
+    writeReg(10, 0);
+    CHECK(audioGetSpeedMultiplier(CHRISTMAS_GOLD) == 1.0f);
+    writeReg(10, 1);
+    CHECK(audioGetSpeedMultiplier(CHRISTMAS_GOLD) < 1.1f);
+    writeReg(10, 100);
     request({1, WRITE_BIT_MASK, 0, 0, 1, 0});
     writeReg(9, 0);
     fakeAdc = 0;
@@ -336,7 +357,7 @@ static void testUnchangedFramesAreNotResent() {
     runFrames(5);
     int before = showCount;
     runFrames(100);                                     // 4 s
-    CHECK(showCount - before >= 3 && showCount - before <= 4);
+    CHECK(showCount - before >= 14 && showCount - before <= 16);    // every 250 ms or so
     before = showCount;
     writeReg(4, 0x60);
     runFrames(1);
@@ -411,7 +432,158 @@ static void testSaving() {
     writeReg(6, 128);
 }
 
+static void testLateSaves() {
+    fakeMillis += 20000; loop();
+    // A change every 0.5 s must not postpone saving for ever
+    int before = nvsWrites;
+    for (int i = 0; i < 100; i++) { writeReg(6, 100 + i); fakeMillis += 500; loop(); }
+    CHECK(nvsWrites - before >= 4 && nvsWrites - before <= 5);
+    fakeMillis += 2000; loop();
+    CHECK(fakeNvs[12] == 199);
+    before = nvsWrites;
+    writeReg(6, 100);                                   // a single change still waits only 1 s
+    fakeMillis += 500; loop();
+    CHECK(nvsWrites == before);
+    fakeMillis += 600; loop();
+    CHECK(nvsWrites == before + 1);
+
+    // A write in the middle of saving neither spoils the saved settings nor gets lost
+    writeReg(6, 101);
+    duringNvsWrite = [] { duringNvsWrite = nullptr; writeReg(6, 102); };
+    fakeMillis += 1500; loop();
+    CHECK(fakeNvs.size() == sizeof(u16_hold) && fakeNvs[12] == 101);
+    fakeMillis += 1500; loop();
+    CHECK(fakeNvs[12] == 102);
+    writeReg(6, 128);
+}
+
+static void testTimingLimits() {
+    CHECK(writeReg(2, 0) == FRAME_INTERVAL_MIN && writeReg(2, 65535) == FRAME_INTERVAL_MAX);
+    CHECK(writeReg(3, 0) == MODE_DURATION_MIN && writeReg(3, 65535) == MODE_DURATION_MAX);
+    for (int v = 5; v <= 200; v++) CHECK(writeReg(2, v) == v);      // everything the app can send
+    request({1, WRITE_MULTI_REG, 0, 2, 0, 2, 4, 0, 0, 0, 0});
+    CHECK(u16_frameInterval == FRAME_INTERVAL_MIN && u16_modeDuration == MODE_DURATION_MIN);
+    fakeMillis += 2000; loop();
+    CHECK(fakeNvs[4] == FRAME_INTERVAL_MIN);            // a changed value is stored like any other
+
+    // Values older firmware may have saved
+    const std::vector<uint8_t> good = fakeNvs;
+    const int cases[][4] = {{0, 0, 30, 10}, {65535, 65535, 200, 36000}, {1, 5, 5, 10}, {77, 100, 77, 100}};
+    for (auto& c : cases) {
+        uint16_t* blob = (uint16_t*)fakeNvs.data();
+        blob[2] = c[0]; blob[3] = c[1];
+        loadConfig();
+        CHECK(u16_frameInterval == c[2] && u16_modeDuration == c[3]);
+    }
+    fakeNvs = good;
+    loadConfig();
+    writeReg(2, 30); writeReg(3, 100);
+}
+
+static void testRejectedMode() {
+    writeReg(1, RADAR);
+    request({1, WRITE_BIT_MASK, 0, 0, 0, 0});           // auto-cycle on
+    CHECK(word(request({1, WRITE_MULTI_REG, 0, 1, 0, 1, 2, 0, 99}), 5) == 0);
+    CHECK(!get_manualMode() && u16_selectedMode == RADAR);
+    CHECK(word(request({1, WRITE_MULTI_REG, 0, 1, 0, 2, 4, 0, 99, 0, 40}), 5) == 1);
+    CHECK(!get_manualMode() && u16_selectedMode == RADAR && u16_frameInterval == 40);
+    CHECK(word(request({1, WRITE_MULTI_REG, 0, 1, 0, 2, 4, 0, COMET, 0, 30}), 5) == 2);
+    CHECK(get_manualMode() && u16_selectedMode == COMET);
+}
+
+static void testColorWipe() {
+    writeReg(6, 128);
+    for (int n : {1, 2, 60}) {
+        writeReg(18, n);
+        writeReg(1, COLOR_WIPE);
+        runFrames(2);
+        int full = 0, dark = 0;
+        for (int i = 0; i < 3 * n; i++) {
+            runFrames(1);
+            full += litFrom(0) == n;
+            dark += litFrom(0) == 0;
+        }
+        CHECK(full == 3 && dark == 0);
+    }
+}
+
+static void testNoMemoryForTheStrip() {
+    writeReg(1, STATIC1); writeReg(4, 0xFF);
+    writeReg(18, 60);
+    runFrames(3);
+    failAllocations = 2;                                // neither the new nor the old count fits
+    writeReg(18, 200);
+    runFrames(1);
+    CHECK(strip.numPixels() == 0 && u16_ledCount == 60);
+    failAllocations = 1;
+    runFrames(200);
+    CHECK(failAllocations == 0 && strip.numPixels() == 60 && litFrom(0) == 60);
+    // Not a busy loop
+    failAllocations = 1000;
+    writeReg(18, 200);
+    runFrames(100);                                     // 4 s
+    CHECK(failAllocations >= 1000 - 2 - 5);
+    failAllocations = 0;
+    runFrames(30);
+    CHECK(litFrom(0) == 60);
+}
+
+static void testPictureHash() {
+    // Two changed bytes, each the last one of a word, used to give the same hash in 0.4 % of cases
+    uint32_t words[50] = {0};
+    uint8_t* p = (uint8_t*)words;
+    const uint32_t blank = pictureHash(p, sizeof(words));
+    int same = 0;
+    for (int a = 1; a < 256; a++) {
+        for (int b = 1; b < 256; b++) {
+            p[3] = a; p[7] = b;
+            same += pictureHash(p, sizeof(words)) == blank;
+            p[7] = 0; p[199] = b;
+            same += pictureHash(p, sizeof(words)) == blank;
+            p[199] = 0;
+        }
+    }
+    CHECK(same == 0);
+}
+
+static void testGoldAtLowBrightness() {
+    writeReg(18, 200);
+    writeReg(1, CHRISTMAS_GOLD);
+    for (int b : {2, 3, 5, 8, 13, 20, 32}) {
+        writeReg(6, b);
+        runFrames(2);
+        int amber = 0;
+        const int frames = 300;
+        for (int f = 0; f < frames; f++) {
+            runFrames(1);
+            for (int i = 0; i < 200; i++) amber += (wire[i] >> 16) >= 2 && ((wire[i] >> 8) & 0xFF) >= 1;
+        }
+        printf("gold at brightness %d: %.1f %% of the LEDs lit in amber\n", b, amber * 100.0 / (200 * frames));
+        CHECK(amber == 200 * frames);
+    }
+    writeReg(6, 1);
+    runFrames(2);
+    CHECK(litFrom(0) == 200);
+    writeReg(6, 0);
+    runFrames(2);
+    CHECK(litFrom(0) == 0);                             // off stays off
+    writeReg(6, 128);
+}
+
 static void testProtocolEdges() {
+    // The longest read reply that fits the length byte; a longer request gets that much
+    for (int qty : {1, 122, 123, 124, 125, 1024}) {
+        std::string all = request({1, READ_HOLD_REG, 0, 0, (uint8_t)(qty >> 8), (uint8_t)qty});
+        int got = std::min(qty, 123);
+        CHECK(word(all, 5) == got && all.size() == (size_t)(1 + 8 + 2 * got) && (uint8_t)all[0] == 8 + 2 * got);
+    }
+    CHECK(request({1, READ_HOLD_REG, 0, 1, 4, 0}).empty());     // past the end
+
+    // A frame that lost its tail does not swallow the next command
+    pCharWrite->value = std::string("\xF0\x01\x81", 3) + std::string(20, 'x');
+    pCharWrite->callbacks->onWrite(pCharWrite);
+    CHECK(rxCollecting && readReg(18) == u16_ledCount && !rxCollecting);
+
     // More registers announced than sent: only what arrived is stored and reported
     uint16_t keep = u16_hold[13];
     std::string reply = request({1, WRITE_MULTI_REG, 0, 11, 0, 3, 6, 0, 55, 0, 66});
@@ -452,6 +624,40 @@ static void testOtaRecovers() {
     Update.failWrites = false;
     CHECK(word(request(start), 5) == 1);                    // a failed update can be retried
     request({1, OTA_ABORT});
+}
+
+// Must run within the first 30 s after setup(): the image is on trial until then.
+static void testFirmwareTrial() {
+    CHECK(verifyRollbackLater());
+    runFrames(10);
+    CHECK(imageConfirmations == 0);
+    failAdvertising = true;
+    fakeServer.connections = 0;
+    fakeAdvertising.active = false;                     // running, but unreachable: not good enough
+    fakeMillis = FIRMWARE_TRIAL_MS + 100;
+    loop();
+    CHECK(imageConfirmations == 0);
+    failAdvertising = false;
+    connectClient();
+    runFrames(1);
+    CHECK(imageConfirmations == 1 && fakeImageState == ESP_OTA_IMG_VALID);
+
+    // An image from USB (no trial) is left alone
+    firmwareConfirmed = false;
+    runFrames(2);
+    CHECK(imageConfirmations == 1);
+
+    // An update during the trial confirms the running image before the old one is overwritten
+    fakeMillis = 100;
+    firmwareConfirmed = false;
+    fakeImageState = ESP_OTA_IMG_PENDING_VERIFY;
+    runFrames(2);
+    CHECK(imageConfirmations == 1);
+    request({1, OTA_START, 0, 0, 16, 0, 0, 0});
+    loop();
+    CHECK(imageConfirmations == 2);
+    request({1, OTA_ABORT});
+    runFrames(2);
 }
 
 // The plain 0.1.1 protocol, exactly as app 1.1 sends it.
@@ -496,10 +702,14 @@ static void testOta() {
     writeReg(6, 99);
     CHECK(word(request({1, OTA_END}), 5) == 1 && Update.activated);
     CHECK(request(start).empty() && Update.activated);  // cannot be overwritten any more
+    const int confirmed = imageConfirmations;
+    fakeImageState = ESP_OTA_IMG_PENDING_VERIFY;
     loop();
-    CHECK(ESP.restarts == 0);
+    runFrames(5);
+    CHECK(ESP.restarts == 0 && litFrom(0) == 0);        // no flash of light before the restart
     fakeMillis += 600;
     loop();
+    CHECK(imageConfirmations == confirmed);             // that would skip the new image's trial
     CHECK(ESP.restarts == 1 && fakeNvs[12] == 99);
 }
 
@@ -510,6 +720,7 @@ int main() {
     CHECK(fakeAdvertising.active);
     connectClient();
     testWavesMatchFloatVersion();
+    testFirmwareTrial();
     testLedCountOverBle();
     testEveryModeAtEveryCount();
     testCustomModeFromStatic();
@@ -520,6 +731,13 @@ int main() {
     testAudio();
     testUnchangedFramesAreNotResent();
     testSaving();
+    testLateSaves();
+    testTimingLimits();
+    testRejectedMode();
+    testColorWipe();
+    testNoMemoryForTheStrip();
+    testPictureHash();
+    testGoldAtLowBrightness();
     testProtocolEdges();
     testOtaRecovers();
     testOta();                                              // last: ends in a restart

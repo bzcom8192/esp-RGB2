@@ -40,6 +40,16 @@ static uint32_t rxLastActivityMs = 0;
 
 static void handleFrame(const uint8_t* frame, uint16_t len);
 
+static bool crcOk(const uint8_t* frame, uint16_t len) {
+    uint16_t received = ((uint16_t)frame[len - 2] << 8) | frame[len - 1];
+    return calculateModbusCRC16((uint8_t*)frame, len - 2) == received;
+}
+
+// A write that is a whole valid frame by itself, length prefix included
+static bool isCompleteFrame(const uint8_t* data, uint16_t len) {
+    return len >= 5 && data[0] == len - 1 && data[1] == DEVICE_ID && crcOk(data + 1, len - 1);
+}
+
 // ---------------------------------------------------------------------
 // Outbound chunked notify
 // ---------------------------------------------------------------------
@@ -126,6 +136,8 @@ class WriteCallbacks : public NimBLECharacteristicCallbacks {
         uint32_t nowMs = millis();
         if (rxCollecting && nowMs - rxLastActivityMs > RX_REASSEMBLY_TIMEOUT_MS) rxCollecting = false;
         rxLastActivityMs = nowMs;
+        // Part of the previous frame got lost: do not let it swallow this one
+        if (rxCollecting && isCompleteFrame(data, len)) rxCollecting = false;
 
         if (!rxCollecting) {
             uint16_t totalLen = data[0];
@@ -177,10 +189,12 @@ class WriteCallbacks : public NimBLECharacteristicCallbacks {
 // ---------------------------------------------------------------------
 // Protocol dispatch
 // ---------------------------------------------------------------------
-static void storeHold(uint16_t addr, uint16_t value) {
-    uint16_t stored = acceptHoldWrite(addr, value, u16_hold[addr]);
-    u16_hold[addr] = stored;
-    if (stored == value) onHoldingRegistersWritten(addr, 1);    // a rejected value changes nothing
+// False if the value was rejected; that changes nothing.
+static bool storeHold(uint16_t addr, uint16_t value) {
+    if (!acceptHoldWrite(addr, value)) return false;
+    u16_hold[addr] = value;
+    onHoldingRegistersWritten(addr, 1);
+    return true;
 }
 
 static void handleFrame(const uint8_t* frame, uint16_t len) {
@@ -197,12 +211,9 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
         return;
     }
 
-    uint16_t crcCalculated = calculateModbusCRC16((uint8_t*)frame, len - 2);
-    uint16_t crcReceived   = ((uint16_t)frame[len - 2] << 8) | frame[len - 1];
-
-    if (crcCalculated != crcReceived) {
+    if (!crcOk(frame, len)) {
         #ifdef __DEBUG_FRAME
-        Serial.printf("[BLE] RX: CRC mismatch! Calc: 0x%04X, Recv: 0x%04X\n", crcCalculated, crcReceived);
+        Serial.println("[BLE] RX: CRC mismatch!");
         #endif
         return;
     }
@@ -220,6 +231,7 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             uint16_t start = ((uint16_t)frame[2] << 8) | frame[3];
             uint16_t qty   = ((uint16_t)frame[4] << 8) | frame[5];
             if ((uint32_t)start + qty > HOLD_REG_SIZE) return;
+            if (qty > PROTOCOL_MAX_READ_REGS) qty = PROTOCOL_MAX_READ_REGS;     // the reply says how many
             outLen = buildResponseReg(id, func, start, qty, &u16_hold[start], outBuf, sizeof(outBuf));
             break;
         }
@@ -252,12 +264,12 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             uint16_t present = (len - 9) / 2;
             if (qty > present) qty = present;
             if (qty == 0) return;
+            uint16_t stored = 0;
             for (uint16_t i = 0; i < qty; i++) {
                 uint16_t value = ((uint16_t)frame[7 + i * 2] << 8) | frame[8 + i * 2];
-                u16_hold[start + i] = acceptHoldWrite(start + i, value, u16_hold[start + i]);
+                stored += storeHold(start + i, value);
             }
-            onHoldingRegistersWritten(start, qty);
-            outLen = buildResponseWriteMulti(id, func, start, qty, outBuf, sizeof(outBuf));
+            outLen = buildResponseWriteMulti(id, func, start, stored, outBuf, sizeof(outBuf));
             break;
         }
         case WRITE_BIT_MASK: {
@@ -329,11 +341,8 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             if (getOtaState() != OTA_RECEIVING) return;
             bool success = otaEnd();
             outLen = buildResponseWriteSingle(id, func, 0, success ? 1 : 0, outBuf, sizeof(outBuf));
-            if (outLen > 0) {
-                notifyFrame(outBuf, outLen);
-                if (success) requestRestart(500);
-            }
-            return;
+            if (success) requestRestart(500);   // before the reply, so loop() never sees a gap
+            break;
         }
         case OTA_ABORT: {
             otaAbort();
@@ -402,7 +411,7 @@ void bleSetup() {
 void bleLoop() {
     // Safety net: startAdvertising() in onDisconnect can fail, which would leave the device
     // unreachable until the next reset.
-    if (pServer->getConnectedCount() > 0 || NimBLEDevice::getAdvertising()->isAdvertising()) {
+    if (bleIsUp()) {
         idleSinceMs = millis();
     } else if (millis() - idleSinceMs > ADV_RESTART_DELAY_MS) {
         idleSinceMs = millis();
@@ -412,6 +421,14 @@ void bleLoop() {
 
 bool bleIsConnected() {
     return connected;
+}
+
+bool bleIsUp() {
+    return pServer->getConnectedCount() > 0 || NimBLEDevice::getAdvertising()->isAdvertising();
+}
+
+bool bleRestartPending() {
+    return restartPending;
 }
 
 bool bleRestartDue() {

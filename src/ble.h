@@ -7,7 +7,9 @@ void bleSetup();
 void bleLoop();               // call every loop(); keeps the device advertising
 
 bool bleIsConnected();
-bool bleRestartDue();         // a client asked for a restart and its reply has had time to go out
+bool bleIsUp();               // connected or advertising, i.e. a client can reach the device
+bool bleRestartPending();     // a client asked for a restart
+bool bleRestartDue();         // ... and its reply has had time to go out
 
 // Set by main.cpp after a WRITE_MULTI_REG / WRITE_SINGLE_REG / bit-write touches
 // the holding registers, so main.cpp knows to (a) apply side effects like

@@ -12,6 +12,7 @@
 #include "ota_ble.h"
 #include "audio.h"
 #include "main.h"
+#include <esp_ota_ops.h>
 
 // #define __DEBUG
 
@@ -24,7 +25,7 @@
 Preferences prefs;
 Adafruit_NeoPixel strip(LED_COUNT_DEFAULT, LED_DATA_PIN, NEO_GRB + NEO_KHZ800);
 
-static void fxChristmas(Rgb (*colorOf)(uint16_t led, uint32_t frame));
+static void fxChristmas(Rgb (*colorOf)(uint16_t led, uint32_t frame), bool keepLit = false);
 
 // Number of LEDs being driven. Only applyLedCount() changes it, always together with the strip
 // buffer; the requested value lives in u16_ledCount.
@@ -55,8 +56,10 @@ uint32_t    u32_Timer2          = 0;   // status LED blink
 static volatile uint32_t u32_configTimer = 0;   // debounced NVS save
 
 static volatile bool configDirty = false;
+static volatile uint32_t u32_dirtySince = 0;    // the oldest change that is not saved yet
 static uint8_t configSaveFailures = 0;
 #define     CONFIG_SAVE_DEBOUNCE_MS   1000
+#define     CONFIG_MAX_UNSAVED_MS     10000     // save by then even if changes keep coming
 #define     CONFIG_RETRY_MS           10000
 #define     CONFIG_SAVE_ATTEMPTS      5
 
@@ -64,13 +67,45 @@ Mode mode = RAINBOW_CYCLE;      // the running one; mirrored in u16_activeMode f
 
 // The strip keeps its picture, so an unchanged frame is only sent once per interval, in case a
 // glitch on the data line or a power dip damaged it.
-#define     SHOW_REFRESH_MS           1000
+#define     SHOW_REFRESH_MS           250
 static uint32_t shownHash  = 0;
 static uint32_t shownMs    = 0;
 static bool     shownValid = false;
 
+static uint8_t brightnessSetting() {
+    return min<uint16_t>(u16_brightness, 255);
+}
+
 static void applyBrightness() {
-    strip.setBrightness(u16_brightness > 255 ? 255 : u16_brightness);
+    strip.setBrightness(brightnessSetting());
+}
+
+// Runs on both tasks.
+static void markConfigDirty() {
+    uint32_t now = millis();
+    if (!configDirty) u32_dirtySince = now;
+    u32_configTimer = now;
+    configDirty     = true;
+}
+
+// After a firmware update the bootloader starts the new image on trial: if the board resets before
+// the image is confirmed, the previous firmware comes back. The Arduino core would confirm it even
+// before setup(); this makes it leave that to confirmFirmware().
+extern "C" bool verifyRollbackLater() { return true; }
+
+#define     FIRMWARE_TRIAL_MS         30000
+static bool firmwareConfirmed = false;
+
+// Must not run once a new update has been activated: the call below would confirm that one.
+static void confirmFirmware() {
+    if (firmwareConfirmed) return;
+    firmwareConfirmed = true;
+    esp_ota_img_states_t state;
+    // An image flashed over USB is not on trial and needs nothing.
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+        state == ESP_OTA_IMG_PENDING_VERIFY) {
+        esp_ota_mark_app_valid_cancel_rollback();
+    }
 }
 
 static void switchMode(Mode next) {
@@ -82,13 +117,7 @@ static void switchMode(Mode next) {
 
 // Sends the frame unless the strip already shows exactly this.
 static void showIfChanged(uint32_t now) {
-    typedef uint32_t __attribute__((may_alias)) Word;
-    const uint8_t* p = strip.getPixels();       // from malloc(), so word-aligned
-    uint32_t bytes = strip.numPixels() * 3u;
-    uint32_t hash = 2166136261u;
-    for (; bytes >= 4; bytes -= 4, p += 4) hash = (hash ^ *(const Word*)p) * 16777619u;
-    for (; bytes > 0; bytes--) hash = (hash ^ *p++) * 16777619u;
-
+    uint32_t hash = pictureHash(strip.getPixels(), strip.numPixels() * 3u);    // from malloc(), so aligned
     if (shownValid && hash == shownHash && now - shownMs < SHOW_REFRESH_MS) return;
     shownHash  = hash;
     shownMs    = now;
@@ -135,6 +164,8 @@ void setup() {
     u32_uptime      = millis() / 1000;
 }
 
+#define     STRIP_RETRY_MS            1000
+
 static void applyLedCount(uint16_t count) {
     // Turn everything off at the old length first, or LEDs past a shorter count stay lit.
     strip.clear();
@@ -145,9 +176,8 @@ static void applyLedCount(uint16_t count) {
     if (strip.numPixels() != count) {
         // Out of memory: go back to the count that worked.
         strip.updateLength(ledCount);
-        u16_ledCount    = ledCount;
-        configDirty     = true;
-        u32_configTimer = millis();
+        u16_ledCount = ledCount;
+        markConfigDirty();
         return;
     }
     ledCount = count;
@@ -160,12 +190,22 @@ static void applyStripRequests() {
         applyBrightness();
     }
     uint16_t wanted = u16_ledCount;
-    if (wanted != ledCount && ledCountValid(wanted)) applyLedCount(wanted);
+    if (wanted != ledCount && ledCountValid(wanted)) {
+        applyLedCount(wanted);
+    } else if (strip.numPixels() != ledCount) {
+        // There was not even memory for the old count: without a buffer the strip stays dark.
+        static uint32_t lastTry = 0;
+        if (millis() - lastTry < STRIP_RETRY_MS) return;
+        lastTry = millis();
+        strip.updateLength(ledCount);
+        shownValid = false;
+    }
 }
 
-// Animations stop during a firmware update: they compete with flash writes and the BLE task.
+// Animations stop during a firmware update: they compete with flash writes and the BLE task. They
+// also stay off between the end of an update and the restart.
 static bool pausedForOta() {
-    bool busy = otaBusy();
+    bool busy = otaBusy() || bleRestartPending();
     if (busy != get_otaUpdating()) {
         set_otaUpdating(busy);
         if (busy) {
@@ -179,16 +219,18 @@ static bool pausedForOta() {
 
 static void saveConfigIfDue() {
     if (!configDirty) return;
-    uint32_t changed = u32_configTimer;     // before millis(): the BLE task may move it meanwhile
+    uint32_t changed = u32_configTimer;     // before millis(): the BLE task may move them meanwhile
+    uint32_t oldest  = u32_dirtySince;
     uint32_t wait = configSaveFailures ? CONFIG_RETRY_MS : CONFIG_SAVE_DEBOUNCE_MS;
-    if (millis() - changed <= wait) return;
+    uint32_t now = millis();
+    if (now - changed <= wait && now - oldest <= CONFIG_MAX_UNSAVED_MS) return;
 
     configDirty = false;                    // before saving, so a write during the save counts
     if (saveConfig()) {
         configSaveFailures = 0;
     } else if (++configSaveFailures < CONFIG_SAVE_ATTEMPTS) {
-        u32_configTimer = millis();
-        configDirty     = true;
+        configDirty = false;                // restarts the waiting time
+        markConfigDirty();
     } else {
         configSaveFailures = 0;             // give up until the next change
     }
@@ -196,10 +238,13 @@ static void saveConfigIfDue() {
 
 void loop() {
     if (bleRestartDue()) {
+        confirmFirmware();                  // or a restart soon after an update would undo it
         if (configDirty) saveConfig();      // a setting changed within the last second
         ESP.restart();
     }
     bleLoop();
+    // The next update overwrites the previous firmware, so there is nothing to go back to then.
+    if (otaBusy() || (millis() >= FIRMWARE_TRIAL_MS && bleIsUp())) confirmFirmware();
     if (!pausedForOta()) {
         audioUpdate();
         applyStripRequests();
@@ -244,8 +289,7 @@ void onHoldingRegistersWritten(uint16_t start, uint16_t quantity) {
         set_manualMode(true);
     }
 
-    u32_configTimer = millis();
-    configDirty     = true;
+    markConfigDirty();
 }
 
 void display(void) {
@@ -287,7 +331,7 @@ void display(void) {
             case STATIC1:           fxStatic(0);                    break;
             case STATIC2:           fxStatic(1);                    break;
             case CUSTOM_PIXELS:     fxCustomPixels();               break;
-            case CHRISTMAS_GOLD:    fxChristmas(xmasGold);          break;
+            case CHRISTMAS_GOLD:    fxChristmas(xmasGold, true);    break;
             case CHRISTMAS_VINTAGE: fxChristmas(xmasVintage);       break;
             case CHRISTMAS_CANDY:   fxChristmas(xmasCandy);         break;
             case MODE_COUNT:                                        return;
@@ -352,6 +396,7 @@ void fxWaves() {
 void fxColorWipe() {
     uint16_t& index = fx.wipeIndex;
     static uint8_t phase = 0;
+    if (index == 0) strip.clear();      // here, so that the completely filled strip is shown too
     for (uint16_t i = 0; i <= index && i < ledCount; i++) {
         uint8_t p = (phase + i * 4) & 0xFF;
         strip.setPixelColor(i, Wheel(p));
@@ -359,7 +404,6 @@ void fxColorWipe() {
     if (++index >= ledCount) {
         index = 0;
         phase += 35;
-        strip.clear();
     }
 }
 
@@ -479,11 +523,13 @@ void fxColorMixWaves() {
 }
 
 // The three modes differ only in the colour function, see christmas.h
-static void fxChristmas(Rgb (*colorOf)(uint16_t led, uint32_t frame)) {
+static void fxChristmas(Rgb (*colorOf)(uint16_t led, uint32_t frame), bool keepLit) {
     static uint32_t frame = 0;
     frame++;
+    const uint32_t scale = strip.getBrightness() + 1u;
     for (uint16_t i = 0; i < ledCount; i++) {
         Rgb c = colorOf(i, frame);
+        if (keepLit) c = xmasKeepLit(c, scale);
         strip.setPixelColor(i, c.r, c.g, c.b);
     }
 }
@@ -528,9 +574,14 @@ void loadConfig() {
 }
 
 bool saveConfig() {
+    // NVS reads the data twice, for the checksum and for writing. A BLE write in between would make
+    // the saved settings unreadable, so it gets a copy that nothing else touches.
+    static uint16_t snapshot[HOLD_REG_SIZE];
+    memcpy(snapshot, u16_hold, sizeof(snapshot));
+
     bool ok = prefs.begin("ledcfg", false);
     if (ok) {
-        ok = prefs.putBytes("hold", u16_hold, sizeof(u16_hold)) == sizeof(u16_hold);
+        ok = prefs.putBytes("hold", snapshot, sizeof(snapshot)) == sizeof(snapshot);
         prefs.end();
     }
     #ifdef __DEBUG
@@ -551,6 +602,9 @@ void fxCustomPixels() {
         uint8_t minB = min<uint16_t>(u16_audioBrightMin, 100) * 255 / 100;
         uint8_t maxB = min<uint16_t>(u16_audioBrightMax, 100) * 255 / 100;
         if (minB > maxB) { uint8_t t = minB; minB = maxB; maxB = t; }
+        // The brightness setting is the upper limit, also for the power supply's sake
+        minB = min(minB, brightnessSetting());
+        maxB = min(maxB, brightnessSetting());
 
         float noiseFloor = (float)u16_audioNoiseFloor;
         float currentLevel = (float)u16_audioLevelRaw;

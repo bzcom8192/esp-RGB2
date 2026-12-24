@@ -7,9 +7,21 @@ currently running animation.
 ## Building
 
 `pio run -e esp32-c3-supermini`. The code targets NimBLE-Arduino **1.4.x** (callback signatures changed in
-2.x). `platformio.ini` pins `espressif32@6.10.0`.
+2.x). `platformio.ini` pins `espressif32@6.10.0` and NimBLE-Arduino 1.4.3.
 
 Host tests, no board needed: `test/host/run.sh` (g++ only).
+
+## Updating and downgrading
+
+- **Keep the strip powered for a minute after an update.** A new firmware is on trial for its first 30 s. If the
+  board resets or loses power before that, it goes back to the previous firmware. That rescues a board from an image
+  that crashes at start. A restart from the app, or starting another update, ends the trial early.
+- **Before going back to 0.1.1, select one of the old modes (0-13).** 0.1.1 stays dark when Gold Twinkle (14) is
+  saved, until another mode is chosen. Vintage and Candy Cane (15, 16) fall back to Custom Pixels.
+- **A saved brightness of 0 stays 0 after a reboot.** 0.1.1 turned it into 128, so a strip saved at 0 now starts dark.
+- **Waves, Mix Waves and Spectrum are up to about 3.5x faster at the fastest speed setting than in 0.1.1**, which
+  could not compute them fast enough. Turn the speed down if that is too fast.
+- Custom Pixels with audio no longer gets brighter than the brightness setting. Raise the brightness if it looks dimmer.
 
 ## Wiring / pin map
 
@@ -72,7 +84,8 @@ receiving in pieces — **your mobile app needs to implement the same
 | 0xFE | PING | DATA(2), send 0xFFFF to get a pong back |
 | 0xFF | RESTART | 0xFF to trigger reboot |
 
-WRITE_MULTI_REG stores the values that are really in the frame; the reply's quantity says how many that were.
+WRITE_MULTI_REG stores the values that are really in the frame; the reply's quantity says how many were accepted.
+A read returns at most 123 registers; the reply's quantity says how many it holds.
 
 All frames end with a 2-byte Modbus CRC16 (same algorithm as before).
 `OTA_START/DATA/END/ABORT` (0x80-0x83) update the firmware over BLE, see
@@ -87,20 +100,20 @@ for 15 s the animation resumes. An image with missing data is refused.
 |---|---|---|
 | 0 | `hold_bits0` | bit0 `manualMode`, bit1 `audioEnable` |
 | 1 | `selectedMode` | forced mode when `manualMode`=1. Writing it sets `manualMode`. Unknown modes are ignored |
-| 2 | `frameInterval` | base animation speed (ms) |
-| 3 | `modeDuration` | auto-cycle duration (×100ms). Auto-cycle skips the static and custom modes |
+| 2 | `frameInterval` | base animation speed (ms), 5-200. Other values are moved into that range |
+| 3 | `modeDuration` | auto-cycle duration (×100ms), 10-36000 (1 s to 1 h), limited the same way. Auto-cycle skips the static and custom modes |
 | 4-5 | `colorHigh/colorLow` | static color 1 (R in low byte of `colorHigh`; G high byte / B low byte of `colorLow`) |
 | 6 | `brightness` | 0-255 |
 | 7-8 | `colorHigh2/colorLow2` | static color 2, same packing |
 | 9 | `audioModeMask` | bit N = mode N is audio-reactive, bit 15 = mode 15 and all later ones. 0 = every mode |
-| 10 | `audioGain` | percent, 100 = 1× |
+| 10 | `audioGain` | percent, 100 = 1×, 0 = no reaction |
 | 11 | `audioNoiseFloor` | ADC counts (0-4095) treated as silence |
 | 12 | `audioAttackMs` | envelope attack time constant |
 | 13 | `audioDecayMs` | envelope decay time constant |
 | 14 | `speedMultMin` | percent, floor of the speed range |
 | 15 | `speedMultMax` | percent, ceiling of the speed range |
-| 16 | `audioBrightMin` | percent, custom-pixel brightness when silent |
-| 17 | `audioBrightMax` | percent, custom-pixel brightness when loud |
+| 16 | `audioBrightMin` | percent, custom-pixel brightness when silent, at most `brightness` |
+| 17 | `audioBrightMax` | percent, custom-pixel brightness when loud, at most `brightness` |
 | 18 | `ledCount` | number of LEDs, 1-300. Out-of-range writes are ignored |
 | 19-31 | — | unused |
 | 32-631 | custom pixels | two per LED: R in the low byte, then G high byte / B low byte |
@@ -148,7 +161,7 @@ The numbers are saved in flash and used by the app: only append new modes. The c
 
 `u16_hold[]` is saved to NVS as a raw byte blob (`Preferences`,
 namespace `ledcfg`, key `hold`) whenever a register write lands,
-debounced by 1s so rapid slider drags in the app don't hammer flash. A failed
+debounced by 1s so rapid slider drags in the app don't hammer flash, but at the latest after 10s. A failed
 write is retried up to 5 times, 10s apart. Pending changes are saved before a restart command or OTA reboot.
 On load, registers missing from a shorter blob get their defaults, and a
 `ledCount` outside 1-300 (older firmware saved 0) becomes 120.

@@ -30,6 +30,7 @@ struct Adafruit_NeoPixel {
         for (int i = 0; i < count * 3; i++) pixels[i] = (pixels[i] * scale) >> 8;
         brightness = next;
     }
+    uint8_t getBrightness() const { return brightness - 1; }
     uint8_t* getPixels() const { return pixels; }
     void clear() { if (pixels) memset(pixels, 0, count * 3); }
     void show() {

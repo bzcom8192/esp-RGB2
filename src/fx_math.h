@@ -44,4 +44,20 @@ static inline int32_t sin32(uint32_t angle) {
     return a + (((SIN_TABLE[i + 1] - a) * frac) >> 8);
 }
 
+// Fingerprint of the pixel buffer (word-aligned), to notice an unchanged picture. The shift carries
+// the top bits back down; without it, changes in the last byte of two words often cancel out.
+static inline uint32_t pictureHash(const uint8_t* p, uint32_t bytes) {
+    typedef uint32_t __attribute__((may_alias)) Word;
+    uint32_t hash = 2166136261u;
+    for (; bytes >= 4; bytes -= 4, p += 4) {
+        hash = (hash ^ *(const Word*)p) * 16777619u;
+        hash ^= hash >> 15;
+    }
+    for (; bytes > 0; bytes--) {
+        hash = (hash ^ *p++) * 16777619u;
+        hash ^= hash >> 15;
+    }
+    return hash;
+}
+
 #endif // __FX_MATH_H__
