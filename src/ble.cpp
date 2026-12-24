@@ -1,10 +1,12 @@
 #include "ble.h"
 #include <NimBLEDevice.h>
 #include <string.h>
+#include <mutex>
 #include "credentials.h"
 #include "variable.h"
 #include "protocol.h"
 #include "ota_ble.h"
+#include "ota_auth.h"
 #include "main.h"
 
 // Force debug logs for BLE transport
@@ -32,6 +34,9 @@ static uint32_t rxLastActivityMs = 0;
 #define RX_REASSEMBLY_TIMEOUT_MS  2000
 
 static void handleFrame(const uint8_t* frame, uint16_t len);
+
+// Guards ota_ble and ota_auth: BLE callbacks run on the NimBLE task, serviceOta() in loop().
+static std::mutex otaMutex;
 
 // ---------------------------------------------------------------------
 // Outbound chunked notify
@@ -72,6 +77,10 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         currentMtu = 23;    // the new client has not negotiated yet
         u16_bleConnStatus = 1;
         rxCollecting = false;
+        {
+            std::lock_guard<std::mutex> lock(otaMutex);
+            otaAuthReset();
+        }
         #ifdef __DEBUG
         Serial.println("[BLE] Client connected!");
         #endif
@@ -83,7 +92,11 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         currentMtu = 23;
         u16_bleConnStatus = 0;
         rxCollecting = false;
-        otaAbort();         // a half-finished update must not block the next one
+        {
+            std::lock_guard<std::mutex> lock(otaMutex);
+            otaAbort();         // a half-finished update must not block the next one
+            otaAuthReset();
+        }
         #ifdef __DEBUG
         Serial.println("[BLE] Client disconnected. Restarting advertising...");
         #endif
@@ -329,27 +342,38 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             return;
         }
 
-        case OTA_START: {
-            // Frame: [ID(1)][FUNC(1)][SIZE(4)][CRC(2)] = 8 bytes
-            if (len < 8) return;
-            uint32_t size = ((uint32_t)frame[2] << 24) | ((uint32_t)frame[3] << 16) |
-                            ((uint32_t)frame[4] << 8)  | frame[5];
-
-            if (getOtaState() != OTA_IDLE) {
-                otaAbort();
+        case OTA_CHALLENGE: {
+            // Frame: [ID(1)][FUNC(1)][KEY_ID(8)][CRC(2)]
+            if (len != 4 + OTA_KEY_ID_SIZE) return;
+            uint8_t challenge[OTA_CHALLENGE_SIZE];
+            {
+                std::lock_guard<std::mutex> lock(otaMutex);
+                otaAuthChallenge(&frame[2], challenge);
             }
-            stopAllAnimations();
-            bool success = otaStart(size);
-            outLen = buildResponseWriteSingle(id, func, 0, success ? 1 : 0, outBuf, sizeof(outBuf));
+            outLen = buildResponseBytes(id, func, challenge, sizeof(challenge), outBuf, sizeof(outBuf));
+            break;
+        }
+        case OTA_ENROLL: {
+            // Frame: [ID(1)][FUNC(1)][PUBLIC_KEY(65)][CRC(2)]. The final answer comes from serviceOta().
+            std::lock_guard<std::mutex> lock(otaMutex);
+            bool waiting = otaAuthRequestEnroll(&frame[2], len - 4, millis());
+            outLen = buildResponseWriteSingle(id, func, 0, waiting ? OTA_ENROLL_PRESS_BUTTON : OTA_ENROLL_REFUSED,
+                                              outBuf, sizeof(outBuf));
+            break;
+        }
+        case OTA_START: {
+            // Frame: [ID(1)][FUNC(1)][SIZE(4)][SHA256(32)][SIGNATURE(64)][CRC(2)]
+            // The unsigned frame of older apps is refused here, before anything is touched.
+            std::lock_guard<std::mutex> lock(otaMutex);
+            if (otaAuthRequestStart(&frame[2], len - 4)) return;    // answered by serviceOta()
+            outLen = buildResponseWriteSingle(id, func, 0, 0, outBuf, sizeof(outBuf));
             break;
         }
         case OTA_DATA: {
-            if (getOtaState() != OTA_RECEIVING) return;
             // Frame: [ID(1)][FUNC(1)][DATA(N)][CRC(2)]
-            if (len < 4) return;
-            uint16_t dataLen = len - 4;
-            bool success = otaWriteChunk(&frame[2], dataLen);
-            if (!success) {
+            std::lock_guard<std::mutex> lock(otaMutex);
+            if (getOtaState() != OTA_RECEIVING) return;
+            if (!otaWriteChunk(&frame[2], len - 4)) {
                 // Write failed -> abort and notify
                 otaAbort();
                 outLen = buildResponseWriteSingle(id, func, 0, 0, outBuf, sizeof(outBuf));
@@ -358,20 +382,24 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
             break;
         }
         case OTA_END: {
-            if (getOtaState() != OTA_RECEIVING) return;
-            bool success = otaEnd();
+            bool success;
+            {
+                std::lock_guard<std::mutex> lock(otaMutex);
+                if (getOtaState() != OTA_RECEIVING) return;
+                success = otaEnd();
+            }
             outLen = buildResponseWriteSingle(id, func, 0, success ? 1 : 0, outBuf, sizeof(outBuf));
-            if (outLen > 0) {
-                notifyFrame(outBuf, outLen);
-                if (success) {
-                    delay(500);
-                    ESP.restart();
-                }
+            notifyFrame(outBuf, outLen);
+            if (success) {
+                delay(500);
+                ESP.restart();
             }
             return;
         }
         case OTA_ABORT: {
+            std::lock_guard<std::mutex> lock(otaMutex);
             otaAbort();
+            otaAuthReset();
             outLen = buildResponseWriteSingle(id, func, 0, 1, outBuf, sizeof(outBuf));
             break;
         }
@@ -391,12 +419,48 @@ static void handleFrame(const uint8_t* frame, uint16_t len) {
     }
 }
 
+static void notifyOtaResult(uint8_t func, uint16_t value) {
+    uint8_t outBuf[8];
+    notifyFrame(outBuf, buildResponseWriteSingle(DEVICE_ID, func, 0, value, outBuf, sizeof(outBuf)));
+}
+
+// The slow parts of the OTA check. Runs in loop(): verifying a signature needs more time and stack
+// than a BLE callback should use.
+static void serviceOta() {
+    bool decided;
+    uint8_t result = OTA_ENROLL_REFUSED;
+    bool pressed = digitalRead(BOOT_BUTTON_PIN) == LOW;
+    {
+        std::lock_guard<std::mutex> lock(otaMutex);
+        decided = otaAuthPollButton(pressed, millis(), result);
+    }
+    if (decided) notifyOtaResult(OTA_ENROLL, result);
+
+    static OtaStartRequest request;
+    {
+        std::lock_guard<std::mutex> lock(otaMutex);
+        if (!otaAuthTakeStart(request)) return;
+    }
+    bool ok = otaAuthVerify(request);
+    {
+        std::lock_guard<std::mutex> lock(otaMutex);
+        if (request.session != otaAuthSession()) return;    // client left or cancelled meanwhile
+        if (ok) {
+            otaAbort();
+            ok = otaStart(request.size, request.hash);
+            if (ok) stopAllAnimations();
+        }
+    }
+    notifyOtaResult(OTA_START, ok ? 1 : 0);
+}
+
 // ---------------------------------------------------------------------
 void bleSetup() {
     #ifdef __DEBUG
     Serial.println("[BLE] Initializing NimBLE...");
     #endif
 
+    otaAuthSetup();
     NimBLEDevice::init(BLE_DEVICE_NAME);
 
     // เปิดใช้งานการจับคู่ (Pairing/Bonding) แบบ Just Works (ไม่ต้องใส่ PIN)
@@ -435,6 +499,8 @@ void bleSetup() {
 }
 
 void bleLoop() {
+    serviceOta();
+
     if (rxCollecting && (millis() - rxLastActivityMs > RX_REASSEMBLY_TIMEOUT_MS)) {
         #ifdef __DEBUG
         Serial.println("[BLE] RX: Fragment timeout. Dropping partial frame.");

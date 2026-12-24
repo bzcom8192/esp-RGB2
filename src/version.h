@@ -4,7 +4,7 @@
 #include "Arduino.h"
 
 const String model          = "ESP32C3-LED-AudioBLE";
-const String version        = "0.1.1";
+const String version        = "0.1.2";
 const String built          = String(__DATE__) + " " + String(__TIME__);
 
 #endif // __VERSION_H

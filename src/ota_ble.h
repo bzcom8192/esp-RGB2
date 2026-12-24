@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <Update.h>
+#include "ota_crypto.h"
 
 typedef enum {
     OTA_IDLE,
@@ -11,8 +12,9 @@ typedef enum {
 } OtaState_t;
 
 void otaInit();
-// ตัด MD5 ออกก่อนเพื่อความง่าย หากต้องการค่อยเพิ่มทีหลัง
-bool otaStart(uint32_t firmwareSize);
+// Call only after the request was authenticated (ota_auth.h). `expectedHash` is the SHA-256 of the
+// whole image; otaEnd() refuses anything else, so injected or missing data never boots.
+bool otaStart(uint32_t firmwareSize, const uint8_t expectedHash[SHA256_SIZE]);
 bool otaWriteChunk(const uint8_t* data, size_t len);
 bool otaEnd();
 void otaAbort();

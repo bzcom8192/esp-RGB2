@@ -26,6 +26,10 @@ uint16_t buildResponseWriteMulti(uint8_t id, uint8_t func, uint16_t start, uint1
 uint16_t buildResponseWriteBit(uint8_t id, uint8_t func, uint16_t addr, uint16_t data,
                                 uint8_t* outBuf, uint16_t outBufSize);
 
+// ID + FUNC + `data` as it is + CRC
+uint16_t buildResponseBytes(uint8_t id, uint8_t func, const uint8_t* data, uint16_t dataLen,
+                            uint8_t* outBuf, uint16_t outBufSize);
+
 uint16_t buildHeartbeat(uint8_t id, uint8_t* outBuf, uint16_t outBufSize);
 
 
@@ -45,10 +49,11 @@ uint16_t buildHeartbeat(uint8_t id, uint8_t* outBuf, uint16_t outBufSize);
 #define                 HEARTBEAT                             0xFD        // Custom: heartbeat
 #define                 PING                                  0xFE        // Custom: ping
 #define                 RESTART                               0xFF        // Custom: restart
-// OTA_START/OTA_DATA/OTA_END (0x80-0x82) reserved for a future BLE OTA feature - not implemented yet.
-#define                 OTA_START                           0x80        // เริ่มต้น (ส่งขนาดไฟล์ + CRC32 รวม)
+#define                 OTA_START                           0x80        // เริ่มต้น (ขนาดไฟล์ + SHA-256 + ลายเซ็น)
 #define                 OTA_DATA                            0x81        // ส่งข้อมูล Chunk
 #define                 OTA_END                             0x82        // จบกระบวนการและตรวจสอบ
 #define                 OTA_ABORT                           0x83        // ยกเลิกกลางคัน
+#define                 OTA_CHALLENGE                       0x84        // ขอ nonce และถามว่าเครื่องนี้ได้รับอนุญาตหรือยัง
+#define                 OTA_ENROLL                          0x85        // ขออนุญาต (ต้องกดปุ่ม BOOT บนบอร์ดยืนยัน)
 
 #endif // __PROTOCOL_H__

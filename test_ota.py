@@ -132,6 +132,7 @@ async def main(firmware_path: str):
             print(f"   ✅ OTA_START สำเร็จ! ESP32 พร้อมรับข้อมูล")
         else:
             print(f"   ❌ OTA_START ล้มเหลว (func={func}, data={data_val})")
+            print("   💡 เฟิร์มแวร์หลัง 0.1.1 รับเฉพาะอัปเดตที่ลงลายเซ็นจากแอป สคริปต์นี้ใช้ได้กับ 0.1.1 หรือเก่ากว่า")
             return
 
         await asyncio.sleep(0.1)

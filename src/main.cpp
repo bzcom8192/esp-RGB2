@@ -7,6 +7,7 @@
 #include "led_config.h"
 #include "protocol.h"
 #include "ble.h"
+#include "ota_auth.h"
 #include "audio.h"
 #include "main.h"
 
@@ -17,6 +18,7 @@
 // ---------------------------------------------------------------------
 #define LED_DATA_PIN      4
 #define STATUS_LED_PIN    8     // onboard blue LED on most Super Mini boards, active-LOW
+// GPIO9 is the BOOT button, see ota_auth.h
 
 Preferences prefs;
 Adafruit_NeoPixel strip(LED_COUNT_DEFAULT, LED_DATA_PIN, NEO_GRB + NEO_KHZ800);
@@ -160,6 +162,7 @@ void loop() {
     }
 
     uint32_t blinkInterval = bleIsConnected() ? 1000 : 250;
+    if (otaAuthWaitingForButton()) blinkInterval = 60;     // a phone is asking for OTA permission
     if (millis() - u32_Timer2 > blinkInterval) {
         u32_Timer2 = millis();
         digitalWrite(STATUS_LED_PIN, !digitalRead(STATUS_LED_PIN));

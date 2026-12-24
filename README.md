@@ -25,7 +25,8 @@ signatures (they changed between v1.4.x and v2.x; this code targets
 
 GPIO2/8/9 are strapping pins on the C3 — GPIO8 is reused here only as an
 *output* after boot, which is safe (strapping is only sampled during
-reset). GPIO2/9 are left free.
+reset). GPIO9 is the BOOT button, read after boot to approve a phone for
+firmware updates; do not wire anything else to it. GPIO2 is left free.
 
 **No level shifter**: run the data line as short as possible, LED #1
 close to the board. If you see the first few pixels glitch, the
@@ -78,8 +79,51 @@ receiving in pieces — **your mobile app needs to implement the same
 | 0xFF | RESTART | 0xFF to trigger reboot |
 
 All frames end with a 2-byte Modbus CRC16 (same algorithm as before).
-`OTA_START/DATA/END/ABORT` (0x80-0x83) update the firmware over BLE, see
-`src/ota_ble.cpp` and `test_ota.py`.
+0x80-0x85 update the firmware, see the next section.
+
+### Firmware updates (OTA)
+
+Only a phone that was approved with the BOOT button can update the firmware.
+
+**First update from a phone:** start the update in the app. When it asks, hold
+the BOOT button on the board for 1 second, within 60 seconds. The status LED
+blinks very fast while the board is waiting. Later updates need no button.
+
+Press the button only while your own app is asking for it: the press approves
+whichever phone is connected at that moment.
+
+**New phone, reinstalled app, or a lost phone:** do the same again. The board
+remembers one phone, so the new approval replaces the old one, and a lost phone
+can no longer update. No cable is needed and settings are kept. If the BOOT
+button is broken, connecting GPIO9 to GND for 1 second does the same. Pressing
+BOOT while the board is powering up starts the ROM download mode instead; just
+reset it.
+
+Flashing over USB always works and does not remove the approval (erasing the
+whole flash does).
+
+How it works: the app keeps a P-256 private key in the Android Keystore. The
+board stores only the public key (NVS namespace `otaauth`, key `pubkey`). There
+is no secret in this repository or on the board.
+
+| Code | Name | App sends (after ID+FUNC) | Board answers |
+|---|---|---|---|
+| 0x84 | OTA_CHALLENGE | KEYID(8) = start of SHA-256(public key) | VERSION(1)=1 TRUSTED(1) NONCE(16) |
+| 0x85 | OTA_ENROLL | PUBKEY(65), uncompressed point | 0x0000 + 2 = press the button; later 1 = approved, 0 = refused |
+| 0x80 | OTA_START | SIZE(4) SHA256(32) SIGNATURE(64) | 0x0000 + 1 = ready, 0 = refused |
+| 0x81 | OTA_DATA | data, up to 236 bytes | nothing, or 0x0000 + 0 on failure |
+| 0x82 | OTA_END | — | 0x0000 + 1 = accepted and rebooting, 0 = refused |
+| 0x83 | OTA_ABORT | — | 0x0000 + 1 |
+
+The signature is ECDSA P-256 with SHA-256, as r and s (32 bytes each), over
+`"LEDSTRIP-OTA-1"` + nonce + size (big-endian) + image SHA-256. A nonce works
+once and only in the connection that asked for it. At OTA_END the board compares
+the received image with the signed hash before making it bootable.
+
+The unsigned OTA_START of older apps and `test_ota.py` is refused with 0.
+
+This protects firmware updates only. Any BLE client can still change settings
+or restart the board.
 
 ## Register map
 
